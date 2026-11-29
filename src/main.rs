@@ -18,6 +18,7 @@ mod gatekeeper;
 mod k8s;
 mod metrics;
 mod otel;
+mod routes;
 mod slack;
 mod tts;
 mod web;
@@ -147,6 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let slack_notifier = Arc::new(SlackNotifier::new());
     let gatekeeper = Arc::new(GatekeeperStore::new());
     let gradium_tts = Arc::new(GradiumTts::new());
+    let agent_registry = Arc::new(routes::agents::AgentRegistry::new());
 
     let state = Arc::new(AppState {
         k8s_client: k8s_client.clone(),
@@ -203,6 +205,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }))
         .with_state(web_state.clone());
 
+    // 1b. Routes du registre dynamique d'agents (protégées par authentification)
+    let auth_registry_clone = auth.clone();
+    let agent_registry_routes = routes::agents::router(agent_registry.clone()).route_layer(
+        middleware::from_fn(move |req, next| {
+            let auth = auth_registry_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }),
+    );
+
     // 2. Routes publiques & endpoints d'ingestion/métriques
     let public_routes = Router::new()
         .route("/health", get(|| async { "OK - Amaraki active" }))
@@ -229,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(public_routes)
         .merge(slack_route)
         .merge(protected_routes)
+        .merge(agent_registry_routes)
         .layer(middleware::from_fn(move |req, next| {
             let auth = auth_log_clone.clone();
             auth::access_log_middleware(auth, req, next)

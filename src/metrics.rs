@@ -3,7 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
+use tracing::warn;
+
+const DEFAULT_MNEMOSYNE_URL: &str = "http://mnemosyne.mnemosyne.svc.cluster.local:3000";
+const MAX_PENDING_DECISIONS: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -168,10 +173,34 @@ pub struct MetricsStore {
     model_stats: Arc<RwLock<HashMap<String, ModelStats>>>,
     tool_stats: Arc<RwLock<HashMap<String, ToolStats>>>,
     recent_executions: Arc<RwLock<VecDeque<ExecutionRecord>>>,
+    mnemosyne_url: String,
+    http_client: reqwest::Client,
+    pending_decisions: Arc<RwLock<VecDeque<serde_json::Value>>>,
+}
+
+impl Default for MetricsStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MetricsStore {
     pub fn new() -> Self {
+        let mnemosyne_url = std::env::var("MNEMOSYNE_URL")
+            .ok()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| DEFAULT_MNEMOSYNE_URL.to_string());
+
+        Self::with_mnemosyne_url(mnemosyne_url)
+    }
+
+    pub fn with_mnemosyne_url(mnemosyne_url: impl Into<String>) -> Self {
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
             start_time: Utc::now(),
             k8s_connected: AtomicBool::new(false),
@@ -183,7 +212,112 @@ impl MetricsStore {
             model_stats: Arc::new(RwLock::new(HashMap::new())),
             tool_stats: Arc::new(RwLock::new(HashMap::new())),
             recent_executions: Arc::new(RwLock::new(VecDeque::with_capacity(50))),
+            mnemosyne_url: mnemosyne_url.into().trim_end_matches('/').to_string(),
+            http_client,
+            pending_decisions: Arc::new(RwLock::new(VecDeque::new())),
         }
+    }
+
+    fn persist_decision_async(&self, event_type: &str, record: &ExecutionRecord) {
+        let payload = serde_json::json!({
+            "source": "amaraki",
+            "event_type": event_type,
+            "job_id": record.id,
+            "agent_name": record.agent_name,
+            "model": record.model,
+            "channel": record.channel,
+            "prompt_preview": record.prompt_preview,
+            "status": record.status,
+            "started_at": record.started_at,
+            "completed_at": record.completed_at,
+            "duration_secs": record.duration_secs,
+            "is_real_success": record.is_real_success,
+            "summary_note": record.summary_note,
+        });
+
+        let client = self.http_client.clone();
+        let target_url = format!("{}/api/v1/decisions", self.mnemosyne_url);
+        let pending = self.pending_decisions.clone();
+
+        tokio::spawn(async move {
+            // Replay any previously buffered decisions first
+            let buffered: Vec<serde_json::Value> = {
+                let mut q = pending.write().await;
+                q.drain(..).collect()
+            };
+
+            for (idx, item) in buffered.iter().enumerate() {
+                match client.post(&target_url).json(item).send().await {
+                    Ok(resp) if resp.status().is_success() => {}
+                    Ok(resp) => {
+                        warn!(
+                            "[MNEMOSYNE] ⚠️ Échec replay décision ({}) vers {}: HTTP {}",
+                            item["job_id"],
+                            target_url,
+                            resp.status()
+                        );
+                        let mut q = pending.write().await;
+                        for rem in buffered[idx..].iter().cloned() {
+                            if q.len() >= MAX_PENDING_DECISIONS {
+                                q.pop_front();
+                            }
+                            q.push_back(rem);
+                        }
+                        if q.len() >= MAX_PENDING_DECISIONS {
+                            q.pop_front();
+                        }
+                        q.push_back(payload);
+                        return;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[MNEMOSYNE] ⚠️ Mnemosyne indisponible lors du replay vers {}: {}",
+                            target_url, e
+                        );
+                        let mut q = pending.write().await;
+                        for rem in buffered[idx..].iter().cloned() {
+                            if q.len() >= MAX_PENDING_DECISIONS {
+                                q.pop_front();
+                            }
+                            q.push_back(rem);
+                        }
+                        if q.len() >= MAX_PENDING_DECISIONS {
+                            q.pop_front();
+                        }
+                        q.push_back(payload);
+                        return;
+                    }
+                }
+            }
+
+            match client.post(&target_url).json(&payload).send().await {
+                Ok(resp) if resp.status().is_success() => {}
+                Ok(resp) => {
+                    warn!(
+                        "[MNEMOSYNE] ⚠️ Erreur persistance décision '{}' vers {}: HTTP {}",
+                        payload["job_id"],
+                        target_url,
+                        resp.status()
+                    );
+                    let mut q = pending.write().await;
+                    if q.len() >= MAX_PENDING_DECISIONS {
+                        q.pop_front();
+                    }
+                    q.push_back(payload);
+                }
+                Err(e) => {
+                    warn!(
+                        "[MNEMOSYNE] ⚠️ Mnemosyne indisponible pour décision '{}' ({}): {}",
+                        payload["job_id"], target_url, e
+                    );
+                    let mut q = pending.write().await;
+                    if q.len() >= MAX_PENDING_DECISIONS {
+                        q.pop_front();
+                    }
+                    q.push_back(payload);
+                }
+            }
+        });
     }
 
     pub fn set_k8s_connected(&self, connected: bool) {
@@ -330,27 +464,30 @@ impl MetricsStore {
         }
 
         // Add to recent executions
+        let exec_record = ExecutionRecord {
+            id: job_id.to_string(),
+            agent_name: agent_name.to_string(),
+            model: model.to_string(),
+            channel: channel.to_string(),
+            prompt_preview: build_prompt_preview(prompt),
+            prompt: prompt.to_string(),
+            status: ExecutionStatus::Running,
+            started_at: now,
+            completed_at: None,
+            duration_secs: None,
+            is_real_success: None,
+            summary_note: None,
+            report_output: None,
+        };
         {
             let mut recents = self.recent_executions.write().await;
             if recents.len() >= 50 {
                 recents.pop_back();
             }
-            recents.push_front(ExecutionRecord {
-                id: job_id.to_string(),
-                agent_name: agent_name.to_string(),
-                model: model.to_string(),
-                channel: channel.to_string(),
-                prompt_preview: build_prompt_preview(prompt),
-                prompt: prompt.to_string(),
-                status: ExecutionStatus::Running,
-                started_at: now,
-                completed_at: None,
-                duration_secs: None,
-                is_real_success: None,
-                summary_note: None,
-                report_output: None,
-            });
+            recents.push_front(exec_record.clone());
         }
+
+        self.persist_decision_async("agent_spawn", &exec_record);
     }
 
     pub async fn record_agent_completion(
@@ -363,6 +500,8 @@ impl MetricsStore {
         let mut target_agent = String::new();
         let mut target_model = String::new();
         let mut computed_duration = duration_secs;
+
+        let mut completed_record: Option<ExecutionRecord> = None;
 
         // Update in recent executions
         {
@@ -387,9 +526,14 @@ impl MetricsStore {
                     computed_duration = Some(dur);
                     target_agent = exec.agent_name.clone();
                     target_model = exec.model.clone();
+                    completed_record = Some(exec.clone());
                     break;
                 }
             }
+        }
+
+        if let Some(ref rec) = completed_record {
+            self.persist_decision_async("agent_completion", rec);
         }
 
         if target_agent.is_empty() {
@@ -478,26 +622,34 @@ impl MetricsStore {
         report_output: String,
     ) {
         let now = Utc::now();
-        let mut recents = self.recent_executions.write().await;
-        for exec in recents.iter_mut() {
-            if exec.id == job_id {
-                exec.status = if is_real_success {
-                    ExecutionStatus::Succeeded
-                } else {
-                    ExecutionStatus::Failed
-                };
-                if exec.completed_at.is_none() {
-                    exec.completed_at = Some(now);
+        let mut updated_record: Option<ExecutionRecord> = None;
+        {
+            let mut recents = self.recent_executions.write().await;
+            for exec in recents.iter_mut() {
+                if exec.id == job_id {
+                    exec.status = if is_real_success {
+                        ExecutionStatus::Succeeded
+                    } else {
+                        ExecutionStatus::Failed
+                    };
+                    if exec.completed_at.is_none() {
+                        exec.completed_at = Some(now);
+                    }
+                    if exec.duration_secs.is_none() {
+                        let diff = now.signed_duration_since(exec.started_at);
+                        exec.duration_secs =
+                            Some((diff.num_milliseconds().max(0) as f64) / 1000.0);
+                    }
+                    exec.is_real_success = Some(is_real_success);
+                    exec.summary_note = Some(summary_note);
+                    exec.report_output = Some(report_output);
+                    updated_record = Some(exec.clone());
+                    break;
                 }
-                if exec.duration_secs.is_none() {
-                    let diff = now.signed_duration_since(exec.started_at);
-                    exec.duration_secs = Some((diff.num_milliseconds().max(0) as f64) / 1000.0);
-                }
-                exec.is_real_success = Some(is_real_success);
-                exec.summary_note = Some(summary_note);
-                exec.report_output = Some(report_output);
-                break;
             }
+        }
+        if let Some(ref rec) = updated_record {
+            self.persist_decision_async("agent_report", rec);
         }
     }
 
@@ -514,34 +666,38 @@ impl MetricsStore {
     }
 
     pub async fn upsert_k8s_execution(&self, record: ExecutionRecord) {
-        let mut recents = self.recent_executions.write().await;
-        if let Some(existing) = recents.iter_mut().find(|e| e.id == record.id) {
-            if existing.prompt.is_empty() && !record.prompt.is_empty() {
-                existing.prompt_preview = build_prompt_preview(&record.prompt);
-                existing.prompt = record.prompt;
+        {
+            let mut recents = self.recent_executions.write().await;
+            if let Some(existing) = recents.iter_mut().find(|e| e.id == record.id) {
+                if existing.prompt.is_empty() && !record.prompt.is_empty() {
+                    existing.prompt_preview = build_prompt_preview(&record.prompt);
+                    existing.prompt = record.prompt;
+                }
+                if existing.completed_at.is_none() {
+                    existing.completed_at = record.completed_at;
+                }
+                if existing.duration_secs.is_none() {
+                    existing.duration_secs = record.duration_secs;
+                }
+                if existing.report_output.as_deref().unwrap_or("").is_empty() {
+                    existing.is_real_success = record.is_real_success;
+                    existing.summary_note = record.summary_note;
+                    existing.report_output = record.report_output;
+                    existing.status = record.status;
+                }
+                return;
             }
-            if existing.completed_at.is_none() {
-                existing.completed_at = record.completed_at;
+
+            recents.push_front(record.clone());
+            let mut sorted: Vec<ExecutionRecord> = recents.drain(..).collect();
+            sorted.sort_by_key(|a| std::cmp::Reverse(a.started_at));
+            sorted.truncate(50);
+            for item in sorted {
+                recents.push_back(item);
             }
-            if existing.duration_secs.is_none() {
-                existing.duration_secs = record.duration_secs;
-            }
-            if existing.report_output.as_deref().unwrap_or("").is_empty() {
-                existing.is_real_success = record.is_real_success;
-                existing.summary_note = record.summary_note;
-                existing.report_output = record.report_output;
-                existing.status = record.status;
-            }
-            return;
         }
 
-        recents.push_front(record);
-        let mut sorted: Vec<ExecutionRecord> = recents.drain(..).collect();
-        sorted.sort_by_key(|a| std::cmp::Reverse(a.started_at));
-        sorted.truncate(50);
-        for item in sorted {
-            recents.push_back(item);
-        }
+        self.persist_decision_async("k8s_upsert", &record);
     }
 
     pub async fn get_recent_executions(&self) -> Vec<ExecutionRecord> {
@@ -1036,5 +1192,101 @@ mod tests {
 
         let snap = store.get_dashboard_summary("amaraki").await;
         assert_eq!(snap.agents_running, 0);
+    }
+
+    #[tokio::test]
+    async fn test_metrics_store_persists_decisions_to_mnemosyne() {
+        use axum::{routing::post, Json, Router};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let received_clone = received.clone();
+
+        let mock_mnemosyne = Router::new().route(
+            "/api/v1/decisions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let store = received_clone.clone();
+                async move {
+                    store.lock().await.push(body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_mnemosyne).await.unwrap();
+        });
+
+        let store = MetricsStore::with_mnemosyne_url(format!("http://{}", addr));
+        store
+            .record_agent_spawn(
+                "job-mnemo-1",
+                "batou",
+                "gemini-3.1-pro",
+                "#ops",
+                "Check cluster health",
+            )
+            .await;
+
+        store
+            .record_agent_completion("job-mnemo-1", true, Some(2.5))
+            .await;
+
+        for _ in 0..40 {
+            if received.lock().await.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let captured = received.lock().await;
+        assert!(captured.len() >= 2);
+        assert!(captured
+            .iter()
+            .any(|d| d["job_id"] == "job-mnemo-1" && d["event_type"] == "agent_spawn"));
+        assert!(captured
+            .iter()
+            .any(|d| d["job_id"] == "job-mnemo-1" && d["event_type"] == "agent_completion"));
+    }
+
+    #[tokio::test]
+    async fn test_metrics_store_buffers_decisions_when_mnemosyne_unavailable() {
+        use axum::{routing::post, Router};
+        use tokio::net::TcpListener;
+
+        // Mock Mnemosyne returning 503 Service Unavailable immediately
+        let mock_mnemosyne = Router::new().route(
+            "/api/v1/decisions",
+            post(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_mnemosyne).await.unwrap();
+        });
+
+        let store = MetricsStore::with_mnemosyne_url(format!("http://{}", addr));
+        store
+            .record_agent_spawn(
+                "job-offline-1",
+                "tachikoma",
+                "opencode/free-default-model",
+                "#ai",
+                "Offline test",
+            )
+            .await;
+
+        for _ in 0..40 {
+            if !store.pending_decisions.read().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let pending = store.pending_decisions.read().await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["job_id"], "job-offline-1");
     }
 }
