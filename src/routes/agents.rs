@@ -1,0 +1,444 @@
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
+
+const DEFAULT_MNEMOSYNE_URL: &str = "http://mnemosyne.mnemosyne.svc.cluster.local:3000";
+
+fn default_actor_type() -> String {
+    "agent".to_string()
+}
+
+fn default_sensitivity_level() -> String {
+    "internal".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentRegistration {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_actor_type")]
+    pub actor_type: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default = "default_sensitivity_level")]
+    pub sensitivity_level: String,
+    #[serde(default)]
+    pub wave: serde_json::Value,
+    #[serde(default = "Utc::now")]
+    pub registered_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegisterAgentPayload {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_actor_type")]
+    pub actor_type: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default = "default_sensitivity_level")]
+    pub sensitivity_level: String,
+    #[serde(default)]
+    pub wave: serde_json::Value,
+}
+
+#[derive(Clone)]
+pub struct AgentRegistry {
+    agents: Arc<RwLock<HashMap<String, AgentRegistration>>>,
+    mnemosyne_url: String,
+    http_client: reqwest::Client,
+}
+
+impl Default for AgentRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentRegistry {
+    pub fn new() -> Self {
+        let mnemosyne_url = std::env::var("MNEMOSYNE_URL")
+            .ok()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| DEFAULT_MNEMOSYNE_URL.to_string());
+
+        Self::with_mnemosyne_url(mnemosyne_url)
+    }
+
+    pub fn with_mnemosyne_url(mnemosyne_url: impl Into<String>) -> Self {
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            agents: Arc::new(RwLock::new(HashMap::new())),
+            mnemosyne_url: mnemosyne_url.into().trim_end_matches('/').to_string(),
+            http_client,
+        }
+    }
+
+    /// Registers or updates an agent in the local registry and forwards the
+    /// registration to Mnemosyne in a non-blocking fire-and-forget task.
+    pub async fn register(&self, payload: RegisterAgentPayload) -> AgentRegistration {
+        let now = Utc::now();
+        let registration = {
+            let mut agents = self.agents.write().await;
+            let registered_at = agents
+                .get(&payload.name)
+                .map(|existing| existing.registered_at)
+                .unwrap_or(now);
+
+            let reg = AgentRegistration {
+                name: payload.name.clone(),
+                url: payload.url,
+                actor_type: payload.actor_type,
+                capabilities: payload.capabilities,
+                sensitivity_level: payload.sensitivity_level,
+                wave: payload.wave,
+                registered_at,
+                updated_at: now,
+            };
+            agents.insert(payload.name.clone(), reg.clone());
+            reg
+        };
+
+        info!(
+            "[REGISTRY] 🤖 Agent '{}' enregistré/mis à jour (url: {}, actor_type: {}, sensitivity: {})",
+            registration.name,
+            registration.url,
+            registration.actor_type,
+            registration.sensitivity_level
+        );
+
+        // Fire-and-forget sync to Mnemosyne
+        let client = self.http_client.clone();
+        let target_url = format!("{}/api/agents/register", self.mnemosyne_url);
+        let reg_clone = registration.clone();
+        tokio::spawn(async move {
+            match client.post(&target_url).json(&reg_clone).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    info!(
+                        "[REGISTRY] ✅ Agent '{}' synchronisé avec Mnemosyne ({})",
+                        reg_clone.name, target_url
+                    );
+                }
+                Ok(resp) => {
+                    warn!(
+                        "[REGISTRY] ⚠️ Mnemosyne a retourné {} lors de l'enregistrement de '{}' ({})",
+                        resp.status(),
+                        reg_clone.name,
+                        target_url
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "[REGISTRY] ⚠️ Mnemosyne indisponible pour '{}' ({}) : {}",
+                        reg_clone.name, target_url, e
+                    );
+                }
+            }
+        });
+
+        registration
+    }
+
+    pub async fn list(&self) -> Vec<AgentRegistration> {
+        let agents = self.agents.read().await;
+        let mut list: Vec<AgentRegistration> = agents.values().cloned().collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    pub async fn get(&self, name: &str) -> Option<AgentRegistration> {
+        let agents = self.agents.read().await;
+        agents.get(name).cloned()
+    }
+}
+
+pub async fn register_agent_handler(
+    State(registry): State<Arc<AgentRegistry>>,
+    Json(payload): Json<RegisterAgentPayload>,
+) -> Response {
+    if payload.name.trim().is_empty() || payload.url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Les champs 'name' et 'url' sont obligatoires"
+            })),
+        )
+            .into_response();
+    }
+
+    let registration = registry.register(payload).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "agent": registration
+        })),
+    )
+        .into_response()
+}
+
+pub async fn list_agents_handler(
+    State(registry): State<Arc<AgentRegistry>>,
+) -> impl IntoResponse {
+    let agents = registry.list().await;
+    Json(serde_json::json!({
+        "status": "ok",
+        "count": agents.len(),
+        "agents": agents
+    }))
+}
+
+pub async fn get_agent_handler(
+    State(registry): State<Arc<AgentRegistry>>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Some(agent) = registry.get(&name).await {
+        (StatusCode::OK, Json(agent)).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "Agent non trouvé dans le registre",
+                "name": name
+            })),
+        )
+            .into_response()
+    }
+}
+
+pub fn router(registry: Arc<AgentRegistry>) -> Router {
+    Router::new()
+        .route("/api/agents/register", post(register_agent_handler))
+        .route("/api/agents", get(list_agents_handler))
+        .route("/api/agents/:name", get(get_agent_handler))
+        .with_state(registry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    async fn spawn_test_router(registry: Arc<AgentRegistry>) -> String {
+        let app = router(registry);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn test_register_and_list_and_get_agent() {
+        // Point to an unused local port to verify non-blocking behavior when Mnemosyne is down
+        let registry = Arc::new(AgentRegistry::with_mnemosyne_url("http://127.0.0.1:1"));
+        let base_url = spawn_test_router(registry.clone()).await;
+        let client = reqwest::Client::new();
+
+        // 1. Register agent via POST /api/agents/register
+        let payload = serde_json::json!({
+            "name": "batou",
+            "url": "http://batou.section9.svc.cluster.local:8080",
+            "actor_type": "agent",
+            "capabilities": ["k8s-ops", "security-audit"],
+            "sensitivity_level": "high",
+            "wave": 1
+        });
+
+        let resp = client
+            .post(format!("{}/api/agents/register", base_url))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["agent"]["name"], "batou");
+        assert_eq!(body["agent"]["sensitivity_level"], "high");
+
+        // 2. List agents via GET /api/agents
+        let list_resp = client
+            .get(format!("{}/api/agents", base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body: serde_json::Value = list_resp.json().await.unwrap();
+        assert_eq!(list_body["count"], 1);
+        assert_eq!(list_body["agents"][0]["name"], "batou");
+
+        // 3. Get agent detail via GET /api/agents/:name
+        let get_resp = client
+            .get(format!("{}/api/agents/batou", base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let agent: AgentRegistration = get_resp.json().await.unwrap();
+        assert_eq!(agent.name, "batou");
+        assert_eq!(agent.capabilities, vec!["k8s-ops", "security-audit"]);
+    }
+
+    #[tokio::test]
+    async fn test_update_existing_agent_preserves_registered_at_and_404_missing() {
+        let registry = Arc::new(AgentRegistry::with_mnemosyne_url("http://127.0.0.1:1"));
+        let base_url = spawn_test_router(registry).await;
+        let client = reqwest::Client::new();
+
+        // Missing agent returns 404
+        let missing = client
+            .get(format!("{}/api/agents/unknown-agent", base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // First registration
+        let first_payload = serde_json::json!({
+            "name": "tachikoma",
+            "url": "http://tachikoma.section9.svc:3000",
+            "actor_type": "agent",
+            "capabilities": ["recon"],
+            "sensitivity_level": "low",
+            "wave": 1
+        });
+        let r1: serde_json::Value = client
+            .post(format!("{}/api/agents/register", base_url))
+            .json(&first_payload)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let initial_registered_at = r1["agent"]["registered_at"].as_str().unwrap().to_string();
+
+        // Update same agent
+        let update_payload = serde_json::json!({
+            "name": "tachikoma",
+            "url": "http://tachikoma-v2.section9.svc:3000",
+            "actor_type": "agent",
+            "capabilities": ["recon", "telemetry"],
+            "sensitivity_level": "medium",
+            "wave": 2
+        });
+        let r2: serde_json::Value = client
+            .post(format!("{}/api/agents/register", base_url))
+            .json(&update_payload)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(r2["agent"]["registered_at"], initial_registered_at);
+        assert_eq!(
+            r2["agent"]["url"],
+            "http://tachikoma-v2.section9.svc:3000"
+        );
+        assert_eq!(r2["agent"]["sensitivity_level"], "medium");
+
+        // Still only 1 entry in registry
+        let list_body: serde_json::Value = client
+            .get(format!("{}/api/agents", base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_body["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_register_agent_forwards_to_mnemosyne_and_validates_input() {
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let received_clone = received.clone();
+
+        let mock_mnemosyne = Router::new().route(
+            "/api/agents/register",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let store = received_clone.clone();
+                async move {
+                    store.lock().await.push(body);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let mnemo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mnemo_addr = mnemo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(mnemo_listener, mock_mnemosyne).await.unwrap();
+        });
+
+        let registry = Arc::new(AgentRegistry::with_mnemosyne_url(format!(
+            "http://{}",
+            mnemo_addr
+        )));
+        let base_url = spawn_test_router(registry).await;
+        let client = reqwest::Client::new();
+
+        // Invalid payload (empty name) -> 400 Bad Request
+        let bad_resp = client
+            .post(format!("{}/api/agents/register", base_url))
+            .json(&serde_json::json!({
+                "name": "   ",
+                "url": "http://example.com"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid payload -> 200 OK and forwarded to mock Mnemosyne
+        let ok_resp = client
+            .post(format!("{}/api/agents/register", base_url))
+            .json(&serde_json::json!({
+                "name": "kusanagi",
+                "url": "http://kusanagi.section9.svc:3000",
+                "actor_type": "orchestrator",
+                "capabilities": ["planning", "routing"],
+                "sensitivity_level": "critical",
+                "wave": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Give the fire-and-forget tokio::spawn a brief moment to deliver
+        for _ in 0..20 {
+            if !received.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let captured = received.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0]["name"], "kusanagi");
+        assert_eq!(captured[0]["actor_type"], "orchestrator");
+    }
+}
