@@ -327,12 +327,15 @@ pub async fn get_agent_routing_handler(
     let decision_clone = decision.clone();
     tokio::spawn(async move {
         let body = serde_json::json!({
-            "actor_name": decision_clone.agent,
-            "decision_type": "pylos_routing",
-            "target": decision_clone.target,
-            "mode": decision_clone.mode,
-            "sensitivity_level": decision_clone.sensitivity_level,
-            "reason": decision_clone.reason,
+            "decision_type": "routing_change",
+            "description": format!(
+                "Pylos routing for '{}': target={}, mode={}, sensitivity={}",
+                decision_clone.agent, decision_clone.target, decision_clone.mode, decision_clone.sensitivity_level
+            ),
+            "rationale": decision_clone.reason,
+            "wave": "Wave 3",
+            "status": "executed",
+            "decided_by": "amaraki",
         });
         let mut req = client.post(&decisions_url).json(&body);
         if let Ok(key) = std::env::var("AMARAKI_API_KEY") {

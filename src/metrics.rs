@@ -296,17 +296,18 @@ impl MetricsStore {
             .await;
 
             let decision_payload = serde_json::json!({
-                "source": "amaraki",
+                "decision_type": "routing_change",
+                "description": format!(
+                    "Mission callback for '{}' (job={}): status={}, delivered={}",
+                    agent_owned, job_id_owned, status, delivery_res.is_ok()
+                ),
+                "rationale": summary,
+                "wave": "Wave 2",
+                "status": if delivery_res.is_ok() { "executed" } else { "rejected" },
+                "decided_by": "amaraki",
                 "event_type": "mission_callback",
                 "job_id": job_id_owned,
                 "agent_name": agent_owned,
-                "status": status,
-                "result_summary": summary,
-                "duration_ms": duration_ms,
-                "callback_url": callback_url,
-                "callback_delivered": delivery_res.is_ok(),
-                "callback_error": delivery_res.err(),
-                "timestamp": timestamp,
             });
             let _ = mnemosyne_client
                 .post(&mnemosyne_decision_url)
@@ -318,19 +319,18 @@ impl MetricsStore {
 
     fn persist_decision_async(&self, event_type: &str, record: &ExecutionRecord) {
         let payload = serde_json::json!({
-            "source": "amaraki",
+            "decision_type": "routing_change",
+            "description": format!(
+                "Execution {} for '{}' (job={}, model={}, channel={}): {:?}",
+                event_type, record.agent_name, record.id, record.model, record.channel, record.status
+            ),
+            "rationale": record.summary_note.clone().or_else(|| Some(record.prompt_preview.clone())),
+            "wave": "Wave 2",
+            "status": "executed",
+            "decided_by": "amaraki",
             "event_type": event_type,
             "job_id": record.id,
             "agent_name": record.agent_name,
-            "model": record.model,
-            "channel": record.channel,
-            "prompt_preview": record.prompt_preview,
-            "status": record.status,
-            "started_at": record.started_at,
-            "completed_at": record.completed_at,
-            "duration_secs": record.duration_secs,
-            "is_real_success": record.is_real_success,
-            "summary_note": record.summary_note,
         });
 
         let client = self.http_client.clone();

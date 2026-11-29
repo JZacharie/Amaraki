@@ -1,5 +1,4 @@
 use crate::gatekeeper::GatekeeperStore;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -223,16 +222,18 @@ impl MnemosyneClient {
         };
 
         let payload = serde_json::json!({
-            "source": "amaraki",
+            "decision_type": "routing_change",
+            "description": format!(
+                "Agent '{}' selected ({}, sensitivity={}) for: {}",
+                selection.agent_name, selection.source, selection.sensitivity_level, task_preview
+            ),
+            "rationale": selection.reason.clone().or_else(|| job_id.map(|j| format!("job_id={}", j))),
+            "wave": "Wave 2",
+            "status": if selection.allowed { "executed" } else { "rejected" },
+            "decided_by": "amaraki",
             "event_type": "agent_selection",
             "job_id": job_id,
             "agent_name": selection.agent_name,
-            "selection_source": selection.source,
-            "sensitivity_level": selection.sensitivity_level,
-            "allowed": selection.allowed,
-            "reason": selection.reason,
-            "task_preview": task_preview,
-            "timestamp": Utc::now().to_rfc3339(),
         });
 
         self.record_decision(payload);
@@ -281,7 +282,7 @@ fn extract_candidates(body: &serde_json::Value) -> Vec<&serde_json::Value> {
 }
 
 fn extract_agent_name(item: &serde_json::Value) -> Option<String> {
-    for key in ["agent_name", "agent", "name"] {
+    for key in ["actor_name", "agent_name", "agent", "name"] {
         if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
