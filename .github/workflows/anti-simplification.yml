@@ -1,0 +1,21 @@
+name: Section 9 Anti-Simplification Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  anti-simplification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Anti-Simplification Gate
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          JOSEPH_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-by-joseph') }}
+        run: |
+          python3 -m unittest discover -s .github/scripts -p "test_*.py"
+          python3 .github/scripts/anti_simplification_gate.py
