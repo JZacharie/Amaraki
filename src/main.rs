@@ -17,11 +17,13 @@ mod auth;
 mod gatekeeper;
 mod k8s;
 mod metrics;
+mod mnemosyne;
 mod otel;
 mod routes;
 mod slack;
 mod tts;
 mod web;
+mod webhook;
 
 use auth::{require_auth_middleware, AuthConfig};
 use gatekeeper::GatekeeperStore;
@@ -149,6 +151,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gatekeeper = Arc::new(GatekeeperStore::new());
     let gradium_tts = Arc::new(GradiumTts::new());
     let agent_registry = Arc::new(routes::agents::AgentRegistry::new());
+    let mnemosyne_client = Arc::new(mnemosyne::MnemosyneClient::new());
+    let trigger_state = Arc::new(routes::trigger::TriggerState::new(
+        k8s_client.clone(),
+        namespace.clone(),
+        agent_runner_image.clone(),
+        metrics.clone(),
+        slack_notifier.clone(),
+        gradium_tts.clone(),
+        mnemosyne_client.clone(),
+    ));
 
     let state = Arc::new(AppState {
         k8s_client: k8s_client.clone(),
@@ -214,6 +226,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
+    // 1c. Route d'orchestration API v1 (/api/v1/trigger protégée par Bearer AMARAKI_API_KEY)
+    let auth_trigger_clone = auth.clone();
+    let trigger_routes = routes::trigger::router(trigger_state.clone()).route_layer(
+        middleware::from_fn(move |req, next| {
+            let auth = auth_trigger_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }),
+    );
+
     // 2. Routes publiques & endpoints d'ingestion/métriques
     let public_routes = Router::new()
         .route("/health", get(|| async { "OK - Amaraki active" }))
@@ -223,6 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/auth/login", post(web::login_handler))
         .route("/metrics", get(web::prometheus_metrics_handler))
         .route("/api/reports", get(web::agent_reports_handler))
+        .route("/api/v1/openapi.json", get(routes::trigger::openapi_handler))
         .route(
             "/api/otel/v1/metrics",
             get(web::opentelemetry_metrics_handler),
@@ -241,6 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(slack_route)
         .merge(protected_routes)
         .merge(agent_registry_routes)
+        .merge(trigger_routes)
         .layer(middleware::from_fn(move |req, next| {
             let auth = auth_log_clone.clone();
             auth::access_log_middleware(auth, req, next)

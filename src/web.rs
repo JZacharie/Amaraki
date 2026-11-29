@@ -354,6 +354,27 @@ pub async fn agent_callback_handler(
         .record_agent_completion(&payload.job_id, payload.success, payload.duration_secs)
         .await;
 
+    let agent_name = state
+        .metrics
+        .get_execution(&payload.job_id)
+        .await
+        .map(|e| e.agent_name)
+        .unwrap_or_else(|| "unknown".to_string());
+    state
+        .metrics
+        .dispatch_job_callback(
+            &payload.job_id,
+            &agent_name,
+            payload.success,
+            if payload.success {
+                "Mission terminée via callback agent"
+            } else {
+                "Mission échouée via callback agent"
+            },
+            payload.duration_secs,
+        )
+        .await;
+
     if let Some(tools) = payload.tool_calls {
         for tool in tools {
             state.metrics.record_tool_invocation(&tool).await;

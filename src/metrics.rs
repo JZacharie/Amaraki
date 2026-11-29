@@ -176,6 +176,7 @@ pub struct MetricsStore {
     mnemosyne_url: String,
     http_client: reqwest::Client,
     pending_decisions: Arc<RwLock<VecDeque<serde_json::Value>>>,
+    callback_urls: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl Default for MetricsStore {
@@ -215,7 +216,104 @@ impl MetricsStore {
             mnemosyne_url: mnemosyne_url.into().trim_end_matches('/').to_string(),
             http_client,
             pending_decisions: Arc::new(RwLock::new(VecDeque::new())),
+            callback_urls: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn register_job_callback(&self, job_id: &str, callback_url: String) {
+        let trimmed = callback_url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut callbacks = self.callback_urls.write().await;
+        callbacks.insert(job_id.to_string(), trimmed);
+    }
+
+    pub async fn take_job_callback(&self, job_id: &str) -> Option<String> {
+        let mut callbacks = self.callback_urls.write().await;
+        callbacks.remove(job_id)
+    }
+
+    /// Dispatches the completion webhook to Moshi (if a callback_url was registered for `job_id`)
+    /// with exponential backoff (3 attempts: 1s, 2s, 4s) and records the outcome in Mnemosyne.
+    pub async fn dispatch_job_callback(
+        &self,
+        job_id: &str,
+        agent: &str,
+        succeeded: bool,
+        result_summary: &str,
+        duration_secs: Option<f64>,
+    ) {
+        let Some(callback_url) = self.take_job_callback(job_id).await else {
+            return;
+        };
+
+        let duration_ms = duration_secs
+            .map(|d| (d * 1000.0).round().max(0.0) as u64)
+            .unwrap_or(0);
+        let status = if succeeded {
+            "succeeded".to_string()
+        } else {
+            "failed".to_string()
+        };
+        let timestamp = Utc::now().to_rfc3339();
+        let summary = if result_summary.trim().is_empty() {
+            if succeeded {
+                "Mission terminée avec succès".to_string()
+            } else {
+                "Mission terminée en échec".to_string()
+            }
+        } else {
+            result_summary.to_string()
+        };
+
+        let payload = crate::webhook::MissionCallbackPayload {
+            job_id: job_id.to_string(),
+            status: status.clone(),
+            result_summary: summary.clone(),
+            duration_ms,
+            agent: agent.to_string(),
+            timestamp: timestamp.clone(),
+        };
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| self.http_client.clone());
+        let mnemosyne_client = self.http_client.clone();
+        let mnemosyne_decision_url = format!("{}/api/v1/decisions", self.mnemosyne_url);
+        let job_id_owned = job_id.to_string();
+        let agent_owned = agent.to_string();
+
+        tokio::spawn(async move {
+            let delivery_res = crate::webhook::send_webhook_with_retry(
+                &client,
+                &callback_url,
+                &payload,
+                3,
+                Duration::from_secs(1),
+            )
+            .await;
+
+            let decision_payload = serde_json::json!({
+                "source": "amaraki",
+                "event_type": "mission_callback",
+                "job_id": job_id_owned,
+                "agent_name": agent_owned,
+                "status": status,
+                "result_summary": summary,
+                "duration_ms": duration_ms,
+                "callback_url": callback_url,
+                "callback_delivered": delivery_res.is_ok(),
+                "callback_error": delivery_res.err(),
+                "timestamp": timestamp,
+            });
+            let _ = mnemosyne_client
+                .post(&mnemosyne_decision_url)
+                .json(&decision_payload)
+                .send()
+                .await;
+        });
     }
 
     fn persist_decision_async(&self, event_type: &str, record: &ExecutionRecord) {

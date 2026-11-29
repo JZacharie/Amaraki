@@ -1335,6 +1335,8 @@ pub async fn sync_jobs(
                         prompt.clone()
                     };
 
+                    let agent_for_cb = agent_name.clone();
+                    let summary_for_cb = analysis.summary_note.clone();
                     metrics
                         .upsert_k8s_execution(crate::metrics::ExecutionRecord {
                             id: name.clone(),
@@ -1356,9 +1358,32 @@ pub async fn sync_jobs(
                             report_output: Some(report_output),
                         })
                         .await;
+                    metrics
+                        .dispatch_job_callback(
+                            &name,
+                            &agent_for_cb,
+                            analysis.is_real_success,
+                            &summary_for_cb,
+                            duration,
+                        )
+                        .await;
                 } else {
                     metrics
                         .record_agent_completion(&name, k8s_succeeded, duration)
+                        .await;
+                    let (agent_name, _, _, _) = extract_job_metadata(&job);
+                    metrics
+                        .dispatch_job_callback(
+                            &name,
+                            &agent_name,
+                            k8s_succeeded,
+                            if k8s_succeeded {
+                                "Mission terminée avec succès"
+                            } else {
+                                "Mission terminée en échec"
+                            },
+                            duration,
+                        )
                         .await;
                 }
             }
@@ -1781,6 +1806,15 @@ pub fn spawn_job_report_watcher(
                                 analysis.is_real_success,
                                 analysis.summary_note.clone(),
                                 analysis.formatted_output.clone(),
+                            )
+                            .await;
+                        metrics
+                            .dispatch_job_callback(
+                                &job_id,
+                                &agent_name,
+                                analysis.is_real_success,
+                                &analysis.summary_note,
+                                duration,
                             )
                             .await;
 
