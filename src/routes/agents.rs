@@ -234,7 +234,118 @@ pub fn router(registry: Arc<AgentRegistry>) -> Router {
         .route("/api/agents/register", post(register_agent_handler))
         .route("/api/agents", get(list_agents_handler))
         .route("/api/agents/:name", get(get_agent_handler))
+        .route("/api/agents/:name/routing", get(get_agent_routing_handler))
         .with_state(registry)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutingDecision {
+    pub agent: String,
+    pub sensitivity_level: String,
+    pub target: String,
+    pub mode: String,
+    pub reason: String,
+    pub pylos_url: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Evaluates Pylos vs direct cloud routing based on `sensitivity_level` (Wave 3 — Issue #6).
+pub fn evaluate_pylos_routing(agent: &str, sensitivity_level: &str, pylos_url: &str) -> RoutingDecision {
+    let norm = sensitivity_level.trim().to_ascii_lowercase();
+    let (target, mode, reason) = match norm.as_str() {
+        "high" | "critical" | "secret" | "restricted" => (
+            "pylos".to_string(),
+            "local_gpu_or_filtered_cloud".to_string(),
+            format!("sensitivity_level='{}' >= HIGH -> routage obligatoire via Pylos (GPU local ou cloud filtré PII)", norm),
+        ),
+        "low" | "public" => (
+            "cloud_direct".to_string(),
+            "direct_cloud".to_string(),
+            format!("sensitivity_level='{}' == LOW -> appel direct LLM cloud autorisé", norm),
+        ),
+        _ => (
+            "pylos".to_string(),
+            "filtered_cloud".to_string(),
+            format!("sensitivity_level='{}' -> routage par défaut via Pylos avec guardrails PII", norm),
+        ),
+    };
+
+    RoutingDecision {
+        agent: agent.to_string(),
+        sensitivity_level: norm,
+        target,
+        mode,
+        reason,
+        pylos_url: pylos_url.to_string(),
+        timestamp: Utc::now(),
+    }
+}
+
+/// `GET /api/agents/:name/routing` — consults local registry & Mnemosyne sensitivity level,
+/// computes routing decision, and logs the decision asynchronously to Mnemosyne.
+pub async fn get_agent_routing_handler(
+    State(registry): State<Arc<AgentRegistry>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let pylos_url = std::env::var("PYLOS_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "http://pylos.pylos.svc.cluster.local:8080".to_string());
+
+    // 1. Resolve sensitivity_level from local registry first, then Mnemosyne /api/v1/actors/{name}
+    let sensitivity_level = if let Some(agent) = registry.get(&name).await {
+        agent.sensitivity_level
+    } else {
+        let actor_url = format!("{}/api/v1/actors/{}", registry.mnemosyne_url, name);
+        let mut req = registry.http_client.get(&actor_url);
+        if let Ok(key) = std::env::var("AMARAKI_API_KEY") {
+            if !key.trim().is_empty() {
+                req = req.bearer_auth(key.trim());
+            }
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("sensitivity_level")
+                        .or_else(|| v.get("actor").and_then(|a| a.get("sensitivity_level")))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| "internal".to_string()),
+            _ => "internal".to_string(),
+        }
+    };
+
+    let decision = evaluate_pylos_routing(&name, &sensitivity_level, &pylos_url);
+
+    // 2. Log routing decision to Mnemosyne in background (fire-and-forget)
+    let client = registry.http_client.clone();
+    let decisions_url = format!("{}/api/v1/decisions", registry.mnemosyne_url);
+    let decision_clone = decision.clone();
+    tokio::spawn(async move {
+        let body = serde_json::json!({
+            "actor_name": decision_clone.agent,
+            "decision_type": "pylos_routing",
+            "target": decision_clone.target,
+            "mode": decision_clone.mode,
+            "sensitivity_level": decision_clone.sensitivity_level,
+            "reason": decision_clone.reason,
+        });
+        let mut req = client.post(&decisions_url).json(&body);
+        if let Ok(key) = std::env::var("AMARAKI_API_KEY") {
+            if !key.trim().is_empty() {
+                req = req.bearer_auth(key.trim());
+            }
+        }
+        if let Err(e) = req.send().await {
+            tracing::debug!("Mnemosyne routing decision log skipped: {}", e);
+        }
+    });
+
+    (StatusCode::OK, Json(decision))
 }
 
 #[cfg(test)]
@@ -445,5 +556,55 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0]["name"], "kusanagi");
         assert_eq!(captured[0]["actor_type"], "orchestrator");
+    }
+
+    #[tokio::test]
+    async fn test_agent_routing_decision_high_and_low_sensitivity() {
+        let registry = Arc::new(AgentRegistry::with_mnemosyne_url("http://127.0.0.1:1"));
+        registry
+            .register(RegisterAgentPayload {
+                name: "batou-sec".to_string(),
+                url: "http://batou.section9.svc:8080".to_string(),
+                actor_type: "agent".to_string(),
+                capabilities: vec!["security".to_string()],
+                sensitivity_level: "high".to_string(),
+                wave: serde_json::json!(3),
+            })
+            .await;
+        registry
+            .register(RegisterAgentPayload {
+                name: "tachikoma-public".to_string(),
+                url: "http://tachikoma.section9.svc:8080".to_string(),
+                actor_type: "agent".to_string(),
+                capabilities: vec!["news".to_string()],
+                sensitivity_level: "low".to_string(),
+                wave: serde_json::json!(3),
+            })
+            .await;
+
+        let base_url = spawn_test_router(registry).await;
+        let client = reqwest::Client::new();
+
+        let high_resp: RoutingDecision = client
+            .get(format!("{}/api/agents/batou-sec/routing", base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(high_resp.target, "pylos");
+        assert_eq!(high_resp.mode, "local_gpu_or_filtered_cloud");
+
+        let low_resp: RoutingDecision = client
+            .get(format!("{}/api/agents/tachikoma-public/routing", base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(low_resp.target, "cloud_direct");
+        assert_eq!(low_resp.mode, "direct_cloud");
     }
 }
