@@ -127,10 +127,15 @@ impl AgentRegistry {
 
         // Fire-and-forget sync to Mnemosyne
         let client = self.http_client.clone();
-        let target_url = format!("{}/api/agents/register", self.mnemosyne_url);
+        let target_url = format!("{}/api/v1/actors", self.mnemosyne_url);
+        let api_key = std::env::var("AMARAKI_API_KEY").ok().filter(|k| !k.is_empty());
         let reg_clone = registration.clone();
         tokio::spawn(async move {
-            match client.post(&target_url).json(&reg_clone).send().await {
+            let mut req = client.post(&target_url).json(&reg_clone);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     info!(
                         "[REGISTRY] ✅ Agent '{}' synchronisé avec Mnemosyne ({})",
@@ -378,7 +383,7 @@ mod tests {
         let received_clone = received.clone();
 
         let mock_mnemosyne = Router::new().route(
-            "/api/agents/register",
+            "/api/v1/actors",
             post(move |Json(body): Json<serde_json::Value>| {
                 let store = received_clone.clone();
                 async move {
