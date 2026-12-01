@@ -1,0 +1,13 @@
+# LanceDB / repowise caches
+.repowise/
+**/*.pkl
+**/*.txn
+**/*.manifest
+**/*.lance
+
+# Build / tooling noise
+__pycache__/
+.claude/
+.vscode/
+
+
