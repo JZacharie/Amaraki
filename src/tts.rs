@@ -54,6 +54,37 @@ impl GradiumTts {
         &self.voice_id
     }
 
+    /// Extrait uniquement le contenu utile d'un compte-rendu d'agent pour la synthèse vocale
+    /// (retire les logs horodatés `[2026-...][TAG]`, les lignes Git `==>`, les notes `Pour info` et les métadonnées de volume).
+    pub fn extract_useful_for_speech(raw: &str) -> String {
+        let mut kept = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Logs horodatés ou tags techniques
+            if (trimmed.starts_with('[') && trimmed.contains("Z]"))
+                || trimmed.starts_with("==>")
+                || trimmed.starts_with("✅ Succès du push")
+                || trimmed.starts_with("========================================")
+            {
+                continue;
+            }
+            // Notes secondaires "(Pour info, ...)"
+            let lower = trimmed.to_lowercase();
+            if lower.starts_with("*(pour info") || lower.starts_with("(pour info") {
+                continue;
+            }
+            // Pied de page métriques/volume
+            if lower.starts_with("volume analysé") || lower.starts_with("volume analyse") {
+                continue;
+            }
+            kept.push(trimmed);
+        }
+        kept.join(" ")
+    }
+
     /// Nettoie et prépare le texte pour une diction naturelle (retrait du markdown, code blocks, etc.)
     pub fn clean_text_for_speech(raw: &str) -> String {
         let mut text = raw.to_string();
@@ -114,8 +145,12 @@ impl GradiumTts {
             })
             .collect();
 
-        // 6. Compactage des espaces multiples
+        // 6. Retrait des parenthèses vides laissées par la suppression d'émojis (ex: "(🔴)" -> "()")
+        let cleaned = cleaned.replace("()", "").replace("( )", "");
+
+        // 7. Compactage des espaces multiples
         let mut result = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        result = result.replace(" .", ".").replace(" ,", ",");
 
         // Limite à ~450 caractères pour garder la réponse vocale percutante et rapide (UTF-8 safe)
         if result.chars().count() > 450 {
@@ -223,5 +258,29 @@ mod tests {
         let cleaned = GradiumTts::clean_text_for_speech(&raw);
         assert!(cleaned.chars().count() <= 451);
         assert!(cleaned.ends_with('.'));
+    }
+
+    #[test]
+    fn test_extract_useful_for_speech_filters_logs_and_metadata() {
+        let raw = "[2026-12-02T13:22:50Z] [AGY_AUTH] 🔑 Session Google OAuth détectée pour joseph.zacharie.ai3@gmail.com sur PVC.\n\
+Aucune urgence critique (🔴) ni action requise aujourd'hui (🟡) parmi les **11 emails non lus** reçus depuis hier 18h CET (uniquement des newsletters, promotions, avis clients et notifications Facebook ⚪).\n\n\
+*(Pour info, avant 18h hier entre 16h21 et 16h37 CET : 3 alertes de connexion/sécurité Google/Cloudflare, Gandi et Netim, ainsi qu'un changement de salle EcoleDirecte.)*\n\n\
+Volume analysé : 11 emails depuis hier 18h CET (26 au total depuis le 01/12) | Exécution : 02/12/2026 à 13h23 UTC | **Rien d'autre ne bloque.**\n\
+[2026-12-02T13:23:55Z] [GIT_PUSH_CHECK] 📤 Vérification des modifications pour les dépôts inscriptibles...\n\
+==> Aucune modification dans [wiki]";
+
+        let useful = GradiumTts::extract_useful_for_speech(raw);
+        assert_eq!(
+            useful,
+            "Aucune urgence critique (🔴) ni action requise aujourd'hui (🟡) parmi les **11 emails non lus** reçus depuis hier 18h CET (uniquement des newsletters, promotions, avis clients et notifications Facebook ⚪)."
+        );
+
+        let speech = GradiumTts::clean_text_for_speech(&useful);
+        assert!(!speech.contains("AGY_AUTH"));
+        assert!(!speech.contains("Pour info"));
+        assert!(!speech.contains("Volume analysé"));
+        assert!(!speech.contains("GIT_PUSH_CHECK"));
+        assert!(!speech.contains("()"));
+        assert!(speech.contains("11 emails non lus"));
     }
 }

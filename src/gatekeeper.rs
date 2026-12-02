@@ -224,8 +224,11 @@ impl GatekeeperStore {
             let summary = "consulter le statut du panier Leclerc Drive, préparer ou valider la liste de courses".to_string();
             return (agent, summary);
         }
-        if lower.contains("opencode-mail") || lower.contains("mail-agent") {
-            let agent = "opencode-mail".to_string();
+        if lower.contains("antigravity-mail")
+            || lower.contains("opencode-mail")
+            || lower.contains("mail-agent")
+        {
+            let agent = "antigravity-mail".to_string();
             let summary = "consulter la boîte Gmail, filtrer les urgences et produire une synthèse"
                 .to_string();
             return (agent, summary);
@@ -423,7 +426,7 @@ impl GatekeeperStore {
             || lower.contains("messagerie")
             || words.contains(&"bal")
         {
-            let agent = "opencode-mail".to_string();
+            let agent = "antigravity-mail".to_string();
             let summary = "consulter la boîte Gmail de Joseph ZACHARIE, filtrer les urgences depuis la veille 18h et produire une synthèse concise".to_string();
             return (agent, summary);
         }
@@ -735,8 +738,11 @@ mod tests {
         let (agent, _) = GatekeeperStore::analyze_intent("opencode-leclerc: ajoute du café");
         assert_eq!(agent, "opencode-leclerc");
 
+        let (agent, _) = GatekeeperStore::analyze_intent("antigravity-mail: résume les mails d'hier");
+        assert_eq!(agent, "antigravity-mail");
+
         let (agent, _) = GatekeeperStore::analyze_intent("opencode-mail: résume les mails d'hier");
-        assert_eq!(agent, "opencode-mail");
+        assert_eq!(agent, "antigravity-mail");
 
         // Keywords
         let (agent, _) =
@@ -744,11 +750,11 @@ mod tests {
         assert_eq!(agent, "opencode-leclerc");
 
         let (agent, _) = GatekeeperStore::analyze_intent("regarde si j'ai reçu un mail urgent");
-        assert_eq!(agent, "opencode-mail");
+        assert_eq!(agent, "antigravity-mail");
 
         let (agent, _) =
             GatekeeperStore::analyze_intent("check ma bal et dis moi s'il y a une urgence");
-        assert_eq!(agent, "opencode-mail");
+        assert_eq!(agent, "antigravity-mail");
 
         let (agent, _) = GatekeeperStore::analyze_intent("vérifie les pods du cluster k8s");
         assert_eq!(agent, "opencode-cluster-remediator");

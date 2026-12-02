@@ -359,10 +359,7 @@ pub async fn spawn_agent_job(
         .await
         .ok()
         .flatten();
-    let model = maybe_config
-        .as_ref()
-        .and_then(|cfg| cfg.model.clone())
-        .unwrap_or_else(|| "opencode/free-default-model".to_string());
+    let model = "Gemini 4 Hydrogen (Medium)".to_string();
 
     // Limitation de la taille du prompt (compatible UTF-8, maîtrise des tokens)
     let bounded_prompt = if prompt.chars().count() > 4000 {
@@ -379,31 +376,8 @@ pub async fn spawn_agent_job(
         .unwrap_or(5)
         .min(15);
 
-    let is_antigravity = maybe_config
-        .as_ref()
-        .and_then(|cfg| cfg.engine.as_deref())
-        .map(|e| e == "antigravity" || e == "agy" || e == "google")
-        .unwrap_or_else(|| {
-            safe_agent_name.contains("antigravity")
-                || safe_agent_name.contains("google")
-                || (model.to_lowercase().contains("gemini")
-                    && (safe_agent_name.contains("antigravity")
-                        || safe_agent_name.contains("google")))
-                || model.to_lowercase().contains("gemini")
-                || model.to_lowercase().starts_with("google/")
-        });
-
-    let engine = if is_antigravity {
-        maybe_config
-            .as_ref()
-            .and_then(|cfg| cfg.engine.clone())
-            .unwrap_or_else(|| "antigravity".to_string())
-    } else {
-        maybe_config
-            .as_ref()
-            .and_then(|cfg| cfg.engine.clone())
-            .unwrap_or_else(|| "opencode".to_string())
-    };
+    let is_antigravity = true;
+    let engine = "antigravity".to_string();
 
     let thinking = maybe_config
         .as_ref()
@@ -1660,10 +1634,17 @@ pub fn format_agent_output(raw_logs: &str) -> String {
             break;
         }
         if capturing {
-            // Filtrer les lignes de bruit internes si nécessaire
-            if !line.starts_with(
+            let trimmed = line.trim();
+            // Filtrer les lignes de bruit techniques (horodatages, sessions OAuth, fallback, git push)
+            let is_noise = trimmed.starts_with(
                 "================================================================================",
-            ) {
+            ) || (trimmed.starts_with('[') && trimmed.contains("Z]"))
+                || trimmed.contains("[AGY_AUTH]")
+                || trimmed.contains("[AGY_FALLBACK]")
+                || trimmed.contains("[GIT_PUSH_CHECK]")
+                || trimmed.starts_with("==>")
+                || trimmed.starts_with("✅ Succès du push");
+            if !is_noise {
                 extracted.push_str(line);
                 extracted.push('\n');
             }
@@ -1849,11 +1830,11 @@ pub fn spawn_job_report_watcher(
                             .await;
 
                         if tts.is_configured() {
-                            let speech_summary = if !analysis.formatted_output.is_empty() {
-                                format!(
-                                    "Chef Amaraki : Compte-rendu de mission pour {}. Statut : {}. {}",
-                                    agent_name, analysis.summary_note, analysis.formatted_output
-                                )
+                            let useful_output = crate::tts::GradiumTts::extract_useful_for_speech(
+                                &analysis.formatted_output,
+                            );
+                            let speech_summary = if !useful_output.is_empty() {
+                                useful_output
                             } else {
                                 format!(
                                     "Chef Amaraki : Compte-rendu de mission pour {}. Statut : {}.",
@@ -1988,13 +1969,13 @@ Te connecter à la boîte mail à l'aide de ces variables d'environnement, lire 
 
     metrics
         .register_agent_full(
-            "opencode-mail",
-            "opencode/mimo-v2.5-free",
-            "Assistant personnel de Joseph ZACHARIE pour le tri et la synthèse des urgences mails (Gmail & Buzz)",
+            "antigravity-mail",
+            "Gemini 4 Hydrogen (Medium)",
+            "Assistant personnel de Joseph ZACHARIE pour le tri et la synthèse des urgences mails (Gmail & Buzz) via Antigravity",
             vec!["buzz".to_string()],
             Some(mail_prompt.to_string()),
             Some(mail_mcp),
-            Some(10),
+            Some(5),
             mail_env,
             None,
             None,
@@ -2025,7 +2006,7 @@ Tu es l'assistant de Joseph ZACHARIE dédié à la gestion des courses et du pan
     metrics
         .register_agent_full(
             "opencode-leclerc",
-            "opencode/mimo-v2.5-free",
+            "Gemini 4 Hydrogen (Medium)",
             "Gestionnaire de panier et courses Leclerc Drive pour Joseph ZACHARIE",
             vec!["leclerc-drive".to_string()],
             Some(leclerc_prompt.to_string()),
@@ -2077,7 +2058,7 @@ Clone dynamiquement tout dépôt `JZacharie/<repo>` nécessaire dans `~/workspac
     metrics
         .register_agent_full(
             "antigravity-pr-updater",
-            "Gemini 3.8 Flash (Medium)",
+            "Gemini 4 Hydrogen (Medium)",
             "Agent Antigravity CLI de mise à jour des PR et projets GitHub de JZacharie (jo3, helmscharts, et dépôts dynamiques)",
             vec!["git".to_string(), "gh".to_string(), "agy".to_string()],
             Some(pr_updater_prompt.to_string()),
@@ -2096,7 +2077,7 @@ Tu disposes de `~/workspace/jo3`, `~/workspace/helmscharts`, `~/workspace/wiki` 
     metrics
         .register_agent_full(
             "antigravity-dev",
-            "Gemini 3.8 Flash (Medium)",
+            "Gemini 4 Hydrogen (Medium)",
             "Agent Antigravity CLI de développement autonome sur les dépôts GitHub de JZacharie (features, fixes, PR)",
             vec!["git".to_string(), "gh".to_string(), "agy".to_string()],
             Some(agy_dev_prompt.to_string()),
@@ -2111,7 +2092,7 @@ Tu disposes de `~/workspace/jo3`, `~/workspace/helmscharts`, `~/workspace/wiki` 
     metrics
         .register_agent_full(
             "antigravity-cli",
-            "Gemini 3.8 Flash (Medium)",
+            "Gemini 4 Hydrogen (Medium)",
             "Agent Antigravity CLI Section 9 : exécution autonome via agy, pull Git jo3/helmscharts/wiki",
             vec!["git".to_string(), "gh".to_string(), "agy".to_string()],
             Some("Agent Antigravity CLI Section 9 opérant sur ~/workspace/jo3, helmscharts et dépôts JZacharie.".to_string()),
@@ -2126,7 +2107,7 @@ Tu disposes de `~/workspace/jo3`, `~/workspace/helmscharts`, `~/workspace/wiki` 
     metrics
         .register_agent_full(
             "worker-google",
-            "Gemini 3.8 Flash (Medium)",
+            "Gemini 4 Hydrogen (Medium)",
             "Worker de type Google (Antigravity CLI / Gemini) : exécution autonome via agy",
             vec!["git".to_string(), "gh".to_string(), "agy".to_string()],
             Some("Worker autonome de type Google opérant via Antigravity CLI (agy).".to_string()),
@@ -2162,7 +2143,7 @@ mod tests {
         let json_raw = r#"{
             "name": "antigravity-cli",
             "description": "Antigravity CLI Agent",
-            "model": "Gemini 3.8 Flash (Medium)",
+            "model": "Gemini 4 Hydrogen (Medium)",
             "engine": "antigravity",
             "thinking": "Medium",
             "skills": [
@@ -2173,7 +2154,7 @@ mod tests {
 
         let config: AgentConfigMapData = serde_json::from_str(json_raw).unwrap();
         assert_eq!(config.name, "antigravity-cli");
-        assert_eq!(config.model.as_deref(), Some("Gemini 3.8 Flash (Medium)"));
+        assert_eq!(config.model.as_deref(), Some("Gemini 4 Hydrogen (Medium)"));
         assert_eq!(config.engine.as_deref(), Some("antigravity"));
         assert_eq!(config.thinking.as_deref(), Some("Medium"));
         let skills = config.skills.expect("skills should be present");
@@ -2187,7 +2168,7 @@ mod tests {
         let json_raw = r#"{
             "name": "worker-google",
             "description": "Google Worker Agent",
-            "model": "Gemini 3.8 Flash (Medium)",
+            "model": "Gemini 4 Hydrogen (Medium)",
             "engine": "google",
             "thinking": "Medium",
             "env": {
@@ -2519,6 +2500,18 @@ mod tests {
         logs.push_str("\n[AGENT_COMPLETED] Fin\n");
         let out = format_agent_output(&logs);
         assert!(out.contains("Sortie tronquée"));
+    }
+
+    #[test]
+    fn test_format_agent_output_strips_session_and_git_noise() {
+        let logs = "[2026-12-02T14:53:04Z] [AGENT_EXEC] Execution d'Antigravity CLI (agy)...\n\
+[2026-12-02T14:53:05Z] [AGY_AUTH] 🔑 Session Google OAuth détectée pour joseph.zacharie.ai3@gmail.com sur PVC.\n\
+Aucune urgence critique parmi les 8 emails non lus.\n\
+[2026-12-02T14:53:55Z] [GIT_PUSH_CHECK] 📤 Vérification des modifications...\n\
+==> Aucune modification dans [wiki]\n\
+[2026-12-02T14:53:56Z] [AGENT_COMPLETED] 🏁 Fin d'exécution\n";
+        let out = format_agent_output(logs);
+        assert_eq!(out, "Aucune urgence critique parmi les 8 emails non lus.");
     }
 
     #[test]

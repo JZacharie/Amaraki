@@ -1256,7 +1256,7 @@ mod tests {
         store
             .register_agent(
                 "opencode-leclerc",
-                "Gemini 3.8 Flash (Medium)",
+                "Gemini 4 Hydrogen (Medium)",
                 "Leclerc",
                 vec![],
             )
@@ -1267,7 +1267,7 @@ mod tests {
             .upsert_k8s_execution(ExecutionRecord {
                 id: "job-orphan".to_string(),
                 agent_name: "opencode-leclerc".to_string(),
-                model: "Gemini 3.8 Flash (Medium)".to_string(),
+                model: "Gemini 4 Hydrogen (Medium)".to_string(),
                 channel: "#ai".to_string(),
                 prompt_preview: "test".to_string(),
                 prompt: "test".to_string(),
