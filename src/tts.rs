@@ -65,6 +65,10 @@ impl GradiumTts {
             }
             // Logs horodatés ou tags techniques
             if (trimmed.starts_with('[') && trimmed.contains("Z]"))
+                || trimmed.contains("[AGY_AUTH]")
+                || trimmed.contains("[AGY_FALLBACK]")
+                || trimmed.contains("[AGENT_FALLBACK]")
+                || trimmed.contains("[GIT_PUSH_CHECK]")
                 || trimmed.starts_with("==>")
                 || trimmed.starts_with("✅ Succès du push")
                 || trimmed.starts_with("========================================")
@@ -263,6 +267,7 @@ mod tests {
     #[test]
     fn test_extract_useful_for_speech_filters_logs_and_metadata() {
         let raw = "[2026-12-02T13:22:50Z] [AGY_AUTH] 🔑 Session Google OAuth détectée pour joseph.zacharie.ai3@gmail.com sur PVC.\n\
+⚠️ [2026-12-02T13:22:51Z] [AGY_FALLBACK] Bascule automatique\n\
 Aucune urgence critique (🔴) ni action requise aujourd'hui (🟡) parmi les **11 emails non lus** reçus depuis hier 18h CET (uniquement des newsletters, promotions, avis clients et notifications Facebook ⚪).\n\n\
 *(Pour info, avant 18h hier entre 16h21 et 16h37 CET : 3 alertes de connexion/sécurité Google/Cloudflare, Gandi et Netim, ainsi qu'un changement de salle EcoleDirecte.)*\n\n\
 Volume analysé : 11 emails depuis hier 18h CET (26 au total depuis le 01/12) | Exécution : 02/12/2026 à 13h23 UTC | **Rien d'autre ne bloque.**\n\

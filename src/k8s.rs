@@ -1620,6 +1620,23 @@ pub fn analyze_agent_mission_result(raw_logs: &str, k8s_succeeded: bool) -> Agen
     }
 }
 
+fn is_technical_noise_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with(
+        "================================================================================",
+    ) || (trimmed.starts_with('[') && trimmed.contains("Z]"))
+        || trimmed.contains("[AGY_AUTH]")
+        || trimmed.contains("[AGY_FALLBACK]")
+        || trimmed.contains("[AGENT_FALLBACK]")
+        || trimmed.contains("[GIT_PUSH_CHECK]")
+        || trimmed.contains("[AGENT_EXEC]")
+        || trimmed.contains("[AGENT_INIT]")
+        || trimmed.contains("[AGENT_COMPLETED]")
+        || trimmed.contains("[PERF]")
+        || trimmed.starts_with("==>")
+        || trimmed.starts_with("✅ Succès du push")
+}
+
 pub fn format_agent_output(raw_logs: &str) -> String {
     // Si les logs contiennent les délimiteurs [AGENT_EXEC] ... [AGENT_COMPLETED]
     let mut extracted = String::new();
@@ -1633,21 +1650,9 @@ pub fn format_agent_output(raw_logs: &str) -> String {
         if line.contains("[AGENT_COMPLETED]") || line.contains("[PERF]") {
             break;
         }
-        if capturing {
-            let trimmed = line.trim();
-            // Filtrer les lignes de bruit techniques (horodatages, sessions OAuth, fallback, git push)
-            let is_noise = trimmed.starts_with(
-                "================================================================================",
-            ) || (trimmed.starts_with('[') && trimmed.contains("Z]"))
-                || trimmed.contains("[AGY_AUTH]")
-                || trimmed.contains("[AGY_FALLBACK]")
-                || trimmed.contains("[GIT_PUSH_CHECK]")
-                || trimmed.starts_with("==>")
-                || trimmed.starts_with("✅ Succès du push");
-            if !is_noise {
-                extracted.push_str(line);
-                extracted.push('\n');
-            }
+        if capturing && !is_technical_noise_line(line) {
+            extracted.push_str(line);
+            extracted.push('\n');
         }
     }
 
@@ -1660,8 +1665,13 @@ pub fn format_agent_output(raw_logs: &str) -> String {
             clean.to_string()
         }
     } else {
-        // Fallback sur les dernières lignes des logs
-        let tail: Vec<&str> = raw_logs.lines().rev().take(30).collect();
+        // Fallback sur les dernières lignes utiles des logs (en filtrant le bruit technique)
+        let tail: Vec<&str> = raw_logs
+            .lines()
+            .filter(|line| !is_technical_noise_line(line))
+            .rev()
+            .take(30)
+            .collect();
         let tail_rev: Vec<&str> = tail.into_iter().rev().collect();
         tail_rev.join("\n")
     }
@@ -2512,6 +2522,19 @@ Aucune urgence critique parmi les 8 emails non lus.\n\
 [2026-12-02T14:53:56Z] [AGENT_COMPLETED] 🏁 Fin d'exécution\n";
         let out = format_agent_output(logs);
         assert_eq!(out, "Aucune urgence critique parmi les 8 emails non lus.");
+    }
+
+    #[test]
+    fn test_format_agent_output_fallback_strips_technical_noise() {
+        let logs =
+            "[2026-12-02T14:53:05Z] [AGY_AUTH] 🔑 Session Google OAuth détectée pour  sur PVC.\n\
+⚠️ [2026-12-02T14:53:06Z] [AGY_FALLBACK] Détection de saturation\n\
+⚠️ [AGENT_FALLBACK] Bascule vers modèle de secours\n\
+Erreur réseau lors de l'appel MCP.\n\
+[2026-12-02T14:53:55Z] [GIT_PUSH_CHECK] 📤 Vérification des modifications...\n\
+==> Aucune modification dans [wiki]\n";
+        let out = format_agent_output(logs);
+        assert_eq!(out, "Erreur réseau lors de l'appel MCP.");
     }
 
     #[test]
