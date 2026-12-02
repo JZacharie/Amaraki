@@ -848,4 +848,67 @@ mod tests {
         assert_eq!(agent, "agent-code-reviewer");
         assert!(summary.contains("..."));
     }
+
+    #[test]
+    fn test_make_key_and_parse_validation() {
+        assert_eq!(GatekeeperStore::make_key("C123", None), "C123");
+        assert_eq!(GatekeeperStore::make_key("C123", Some("  ")), "C123");
+        assert_eq!(
+            GatekeeperStore::make_key("C123", Some(" 1700.1 ")),
+            "C123:1700.1"
+        );
+
+        assert_eq!(GatekeeperStore::parse_validation("Oui !"), UserValidationIntent::Yes);
+        assert_eq!(GatekeeperStore::parse_validation("d'accord."), UserValidationIntent::Yes);
+        assert_eq!(GatekeeperStore::parse_validation("Non"), UserValidationIntent::No);
+        assert_eq!(GatekeeperStore::parse_validation("Annuler!"), UserValidationIntent::Stop);
+        assert_eq!(
+            GatekeeperStore::parse_validation("  fais plutôt un rebase "),
+            UserValidationIntent::NewInstruction("fais plutôt un rebase".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pending_store_and_should_trigger() {
+        let store = GatekeeperStore::new();
+        let key = GatekeeperStore::make_key("C999", Some("123.45"));
+
+        // Unrelated message does not trigger
+        assert!(
+            !store
+                .should_trigger("message", "bonjour tout le monde", "C999", "U1", Some("123.45"), false, None)
+                .await
+        );
+
+        // DM, app_mention, keyword, media trigger
+        assert!(store.should_trigger("message", "salut", "D12345", "U1", None, false, None).await);
+        assert!(store.should_trigger("app_mention", "salut", "C999", "U1", None, false, None).await);
+        assert!(store.should_trigger("message", "hey Aramaki check", "C999", "U1", None, false, None).await);
+        assert!(store.should_trigger("message", "", "C999", "U1", None, true, None).await);
+
+        // Pending thread triggers, then stops triggering after removal
+        store
+            .set_pending(
+                key.clone(),
+                PendingValidation {
+                    channel: "C999".to_string(),
+                    thread_ts: "123.45".to_string(),
+                    user: Some("U1".to_string()),
+                    agent_name: "antigravity-dev".to_string(),
+                    action_summary: "summary".to_string(),
+                    full_prompt: "prompt".to_string(),
+                    awaiting_clarification: false,
+                    created_at: Utc::now(),
+                },
+            )
+            .await;
+        assert!(store.get_pending(&key).await.is_some());
+        assert!(
+            store
+                .should_trigger("message", "oui", "C999", "U1", Some("123.45"), false, None)
+                .await
+        );
+        assert!(store.remove_pending(&key).await.is_some());
+        assert!(store.get_pending(&key).await.is_none());
+    }
 }
