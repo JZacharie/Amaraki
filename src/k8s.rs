@@ -2029,41 +2029,33 @@ Tu es l'assistant de Joseph ZACHARIE dédié à la gestion des courses et du pan
         .await;
 
     let default_agy_repos = || {
+        let s9_repo = |name: &str, url: &str| AgentGitRepo {
+            url: url.to_string(),
+            name: Some(name.to_string()),
+            branch: Some("main".to_string()),
+            path: Some(name.to_string()),
+            writable: Some(true),
+            secret_ref: Some("amaraki-github-credentials".to_string()),
+            token_key: Some("GITHUB_TOKEN".to_string()),
+        };
         vec![
-            AgentGitRepo {
-                url: "https://github.com/JZacharie/jo3.git".to_string(),
-                name: Some("jo3".to_string()),
-                branch: Some("main".to_string()),
-                path: Some("jo3".to_string()),
-                writable: Some(true),
-                secret_ref: Some("amaraki-github-credentials".to_string()),
-                token_key: Some("GITHUB_TOKEN".to_string()),
-            },
-            AgentGitRepo {
-                url: "https://github.com/JZacharie/helmscharts.git".to_string(),
-                name: Some("helmscharts".to_string()),
-                branch: Some("main".to_string()),
-                path: Some("helmscharts".to_string()),
-                writable: Some(true),
-                secret_ref: Some("amaraki-github-credentials".to_string()),
-                token_key: Some("GITHUB_TOKEN".to_string()),
-            },
-            AgentGitRepo {
-                url: "https://github.com/JZacharie/amaraki-agent-memory.git".to_string(),
-                name: Some("wiki".to_string()),
-                branch: Some("main".to_string()),
-                path: Some("wiki".to_string()),
-                writable: Some(true),
-                secret_ref: Some("amaraki-github-credentials".to_string()),
-                token_key: Some("GITHUB_TOKEN".to_string()),
-            },
+            s9_repo("jo3", "https://github.com/JZacharie/jo3.git"),
+            s9_repo("helmscharts", "https://github.com/JZacharie/helmscharts.git"),
+            s9_repo("Amaraki", "https://github.com/JZacharie/Amaraki.git"),
+            s9_repo("Kusanagi", "https://github.com/JZacharie/Kusanagi.git"),
+            s9_repo("Mnemosyne", "https://github.com/JZacharie/Mnemosyne.git"),
+            s9_repo("Pylos", "https://github.com/JZacharie/Pylos.git"),
+            s9_repo("Iris", "https://github.com/JZacharie/Iris.git"),
+            s9_repo("Moshi", "https://github.com/JZacharie/Moshi.git"),
+            s9_repo("leclerc-mcp", "https://github.com/JZacharie/leclerc-mcp.git"),
+            s9_repo("alexa-mcp", "https://github.com/JZacharie/alexa-mcp.git"),
+            s9_repo("wiki", "https://github.com/JZacharie/amaraki-agent-memory.git"),
         ]
     };
 
-    let pr_updater_prompt = r#"# Agent « Antigravity PR Updater » Section 9
-Tu es l'agent autonome Antigravity CLI (agy) chargé de mettre à jour les Pull Requests et projets GitHub de JZacharie depuis jo3.
-Tu disposes de `~/workspace/jo3`, `~/workspace/helmscharts`, `~/workspace/wiki`, ainsi que de `gh`, `git`, `helm` et `kubectl` pré-authentifiés.
-Clone dynamiquement tout dépôt `JZacharie/<repo>` nécessaire dans `~/workspace/<repo>`, mets à jour / rebase les PR, exécute les vérifications, pousse les mises à jour et produis un compte-rendu structuré pour Slack."#;
+    let pr_updater_prompt = r#"# Agent « Antigravity PR, Version & Project Updater » Section 9
+Tu es l'agent autonome Antigravity CLI (agy) chargé de la gestion de version de l'image Docker du job runner (`helmscharts/images/opencode/Dockerfile`), de la synchronisation `jo3`/`helmscharts`/apps Section 9 (`Amaraki`, `Kusanagi`, `Mnemosyne`, `Pylos`, `Iris`, `Moshi`, `leclerc-mcp`, `alexa-mcp`, `wiki`) et de la mise à jour des Pull Requests GitHub de JZacharie.
+Vérifie les dernières versions des applications installées dans les Dockerfiles, mets à jour les versions/PRs, exécute les vérifications (`helm lint`, `cargo test`) et produis un compte-rendu structuré pour Slack."#;
 
     metrics
         .register_agent_full(
