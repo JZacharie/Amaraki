@@ -256,10 +256,49 @@ impl GatekeeperStore {
                     .to_string();
             return (agent, summary);
         }
-        if lower.contains("agent-k8s-diagnostician") || lower.contains("k8s-diagnostician") {
-            let agent = "opencode-cluster-remediator".to_string();
+        if lower.contains("agent-kusanagi-tech-scout")
+            || lower.contains("kusanagi-tech-scout")
+            || lower.contains("tech-scout")
+            || lower.contains("news kusanagi")
+            || lower.contains("news de kusanagi")
+            || lower.contains("kusanagi news")
+            || lower.contains("veille techno")
+            || (lower.contains("kusanagi") && (lower.contains("news") || lower.contains("nouveaut")))
+            || ((lower.contains("nouveaut") || lower.contains("tester dans le cluster"))
+                && (lower.contains("cluster") || lower.contains("propos") || lower.contains("impl")))
+        {
+            let agent = "agent-kusanagi-tech-scout".to_string();
             let summary =
-                "diagnostiquer l'état des pods et analyser les anomalies du cluster Kubernetes"
+                "analyser les news Kusanagi, identifier les nouveautés testables sur jo3 et proposer des POC sur #ai"
+                    .to_string();
+            return (agent, summary);
+        }
+        if lower.contains("agent-prod-readiness")
+            || lower.contains("prod-readiness")
+            || lower.contains("go/no-go")
+            || lower.contains("go no-go")
+            || lower.contains("go-no-go")
+            || lower.contains("passage en prod")
+            || lower.contains("mise en prod")
+            || lower.contains("checklist prod")
+            || lower.contains("cartographie")
+            || lower.contains("synoptique")
+            || lower.contains("plan de reprise")
+            || words.contains(&"drp")
+            || lower.contains("pentest")
+            || lower.contains("test de charge")
+            || lower.contains("load test")
+        {
+            let agent = "agent-prod-readiness".to_string();
+            let summary =
+                "auditer la préparation à la production (cartographie, résilience, observabilité, DRP, dérives, sécurité) et rendre un verdict Go / No-Go"
+                    .to_string();
+            return (agent, summary);
+        }
+        if lower.contains("agent-k8s-diagnostician") || lower.contains("k8s-diagnostician") {
+            let agent = "agent-k8s-diagnostician".to_string();
+            let summary =
+                "diagnostiquer l'état des pods, la dérive GitOps et les anomalies silencieuses du cluster Kubernetes"
                     .to_string();
             return (agent, summary);
         }
@@ -817,6 +856,27 @@ mod tests {
             "antigravity-pr-updater: rebase les pull requests de jo3 et helmscharts",
         );
         assert_eq!(agent, "antigravity-pr-updater");
+
+        // Production Readiness & K8s Diagnostician
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "lance un audit passage en prod Go/No-Go sur le service pylos",
+        );
+        assert_eq!(agent, "agent-prod-readiness");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "génère la cartographie synoptique et vérifie le DRP du cluster",
+        );
+        assert_eq!(agent, "agent-prod-readiness");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "agent-k8s-diagnostician: vérifie les états incohérents et la dérive",
+        );
+        assert_eq!(agent, "agent-k8s-diagnostician");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "regarde les news de kusanagi et propose des nouveautés à tester dans le cluster",
+        );
+        assert_eq!(agent, "agent-kusanagi-tech-scout");
 
         let (agent, _) = GatekeeperStore::analyze_intent("lance un dev avec antigravity sur Pylos");
         assert_eq!(agent, "antigravity-dev");

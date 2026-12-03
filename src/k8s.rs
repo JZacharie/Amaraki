@@ -43,6 +43,8 @@ pub struct AgentConfigMapData {
     pub engine: Option<String>,
     #[serde(default)]
     pub thinking: Option<String>,
+    #[serde(default, alias = "serviceAccount")]
+    pub service_account: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +194,7 @@ pub async fn get_agent_config(
                         git_repos: None,
                         engine: None,
                         thinking: None,
+                        service_account: None,
                     }));
                 }
             }
@@ -359,7 +362,11 @@ pub async fn spawn_agent_job(
         .await
         .ok()
         .flatten();
-    let model = "Gemini 4 Hydrogen (Medium)".to_string();
+    let model = maybe_config
+        .as_ref()
+        .and_then(|cfg| cfg.model.clone())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "Gemini 4 Hydrogen (Medium)".to_string());
 
     // Limitation de la taille du prompt (compatible UTF-8, maîtrise des tokens)
     let bounded_prompt = if prompt.chars().count() > 4000 {
@@ -376,8 +383,15 @@ pub async fn spawn_agent_job(
         .unwrap_or(5)
         .min(15);
 
-    let is_antigravity = true;
-    let engine = "antigravity".to_string();
+    let engine = maybe_config
+        .as_ref()
+        .and_then(|cfg| cfg.engine.clone())
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| "antigravity".to_string());
+    let is_antigravity = matches!(
+        engine.to_lowercase().as_str(),
+        "antigravity" | "agy" | "google"
+    );
 
     let thinking = maybe_config
         .as_ref()
@@ -619,8 +633,13 @@ pub async fn spawn_agent_job(
         .map(|name| json!({ "name": name }))
         .collect();
 
-    let service_account_name =
-        std::env::var("AGENT_SERVICE_ACCOUNT").unwrap_or_else(|_| "amaraki-sa".to_string());
+    let service_account_name = maybe_config
+        .as_ref()
+        .and_then(|cfg| cfg.service_account.clone())
+        .filter(|sa| !sa.trim().is_empty())
+        .unwrap_or_else(|| {
+            std::env::var("AGENT_SERVICE_ACCOUNT").unwrap_or_else(|_| "amaraki-sa".to_string())
+        });
 
     // Force l'architecture des Jobs pilotés par Amaraki (amd64 par défaut).
     let node_selector = agent_node_selector();
