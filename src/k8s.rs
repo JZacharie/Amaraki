@@ -2203,16 +2203,25 @@ Tu es l'assistant de Joseph ZACHARIE dédié à la gestion des courses et du pan
         };
         vec![
             s9_repo("jo3", "https://github.com/JZacharie/jo3.git"),
-            s9_repo("helmscharts", "https://github.com/JZacharie/helmscharts.git"),
+            s9_repo(
+                "helmscharts",
+                "https://github.com/JZacharie/helmscharts.git",
+            ),
             s9_repo("Amaraki", "https://github.com/JZacharie/Amaraki.git"),
             s9_repo("Kusanagi", "https://github.com/JZacharie/Kusanagi.git"),
             s9_repo("Mnemosyne", "https://github.com/JZacharie/Mnemosyne.git"),
             s9_repo("Pylos", "https://github.com/JZacharie/Pylos.git"),
             s9_repo("Iris", "https://github.com/JZacharie/Iris.git"),
             s9_repo("Moshi", "https://github.com/JZacharie/Moshi.git"),
-            s9_repo("leclerc-mcp", "https://github.com/JZacharie/leclerc-mcp.git"),
+            s9_repo(
+                "leclerc-mcp",
+                "https://github.com/JZacharie/leclerc-mcp.git",
+            ),
             s9_repo("alexa-mcp", "https://github.com/JZacharie/alexa-mcp.git"),
-            s9_repo("wiki", "https://github.com/JZacharie/amaraki-agent-memory.git"),
+            s9_repo(
+                "wiki",
+                "https://github.com/JZacharie/amaraki-agent-memory.git",
+            ),
         ]
     };
 

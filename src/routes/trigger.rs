@@ -8,7 +8,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -344,11 +344,9 @@ pub async fn trigger_handler(
         if let Some(cb_url) = callback_url {
             state.metrics.register_job_callback(&sim_id, cb_url).await;
         }
-        state.mnemosyne.record_selection_decision(
-            Some(&sim_id),
-            instruction_trimmed,
-            &selection,
-        );
+        state
+            .mnemosyne
+            .record_selection_decision(Some(&sim_id), instruction_trimmed, &selection);
         state
             .metrics
             .record_agent_spawn(
@@ -376,7 +374,10 @@ pub async fn trigger_handler(
                     &sim_id_clone,
                     true,
                     summary.clone(),
-                    format!("Rapport simulé pour {} (job {}).", agent_clone, sim_id_clone),
+                    format!(
+                        "Rapport simulé pour {} (job {}).",
+                        agent_clone, sim_id_clone
+                    ),
                 )
                 .await;
             metrics_clone
@@ -475,6 +476,7 @@ mod tests {
     use crate::auth::{require_auth_middleware, AuthConfig};
     use crate::webhook::MissionCallbackPayload;
     use axum::middleware;
+    use axum::routing::get;
     use std::collections::HashMap;
     use tokio::net::TcpListener;
     use tokio::sync::RwLock;
@@ -508,10 +510,7 @@ mod tests {
             Arc::new(GradiumTts::new()),
             mnemosyne,
         );
-        state.rate_limiter = Arc::new(RateLimiter::new(
-            rate_limit_max,
-            Duration::from_secs(60),
-        ));
+        state.rate_limiter = Arc::new(RateLimiter::new(rate_limit_max, Duration::from_secs(60)));
         state.sim_completion_delay = Duration::from_millis(50);
 
         let auth_clone = auth.clone();
@@ -532,7 +531,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_trigger_requires_bearer_auth_and_validates_input() {
-        let base_url = spawn_test_app(test_auth("test-amaraki-key"), "http://127.0.0.1:1".into(), 60).await;
+        let base_url = spawn_test_app(
+            test_auth("test-amaraki-key"),
+            "http://127.0.0.1:1".into(),
+            60,
+        )
+        .await;
         let client = reqwest::Client::new();
 
         // 1. Missing auth -> 401
@@ -690,12 +694,8 @@ mod tests {
             axum::serve(mock_listener, mock_app).await.unwrap();
         });
 
-        let base_url = spawn_test_app(
-            test_auth("key-123"),
-            format!("http://{}", mock_addr),
-            2,
-        )
-        .await;
+        let base_url =
+            spawn_test_app(test_auth("key-123"), format!("http://{}", mock_addr), 2).await;
         let client = reqwest::Client::new();
 
         // 1st request: denied by Mnemosyne -> 403

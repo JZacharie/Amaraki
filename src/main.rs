@@ -244,7 +244,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/auth/login", post(web::login_handler))
         .route("/metrics", get(web::prometheus_metrics_handler))
         .route("/api/reports", get(web::agent_reports_handler))
-        .route("/api/v1/openapi.json", get(routes::trigger::openapi_handler))
+        .route(
+            "/api/v1/openapi.json",
+            get(routes::trigger::openapi_handler),
+        )
         .route(
             "/api/otel/v1/metrics",
             get(web::opentelemetry_metrics_handler),

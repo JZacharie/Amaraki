@@ -735,8 +735,7 @@ impl MetricsStore {
                     }
                     if exec.duration_secs.is_none() {
                         let diff = now.signed_duration_since(exec.started_at);
-                        exec.duration_secs =
-                            Some((diff.num_milliseconds().max(0) as f64) / 1000.0);
+                        exec.duration_secs = Some((diff.num_milliseconds().max(0) as f64) / 1000.0);
                     }
                     exec.is_real_success = Some(is_real_success);
                     exec.summary_note = Some(summary_note);

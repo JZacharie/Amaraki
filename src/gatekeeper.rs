@@ -290,7 +290,9 @@ impl GatekeeperStore {
         }
         if lower.contains("agent-dev-frontend")
             || lower.contains("dev-frontend")
-            || ((lower.contains("frontend") || lower.contains("gui") || lower.contains("interface"))
+            || ((lower.contains("frontend")
+                || lower.contains("gui")
+                || lower.contains("interface"))
                 && (lower.contains("dev")
                     || lower.contains("impl")
                     || lower.contains("crée")
@@ -345,9 +347,12 @@ impl GatekeeperStore {
             || lower.contains("news de kusanagi")
             || lower.contains("kusanagi news")
             || lower.contains("veille techno")
-            || (lower.contains("kusanagi") && (lower.contains("news") || lower.contains("nouveaut")))
+            || (lower.contains("kusanagi")
+                && (lower.contains("news") || lower.contains("nouveaut")))
             || ((lower.contains("nouveaut") || lower.contains("tester dans le cluster"))
-                && (lower.contains("cluster") || lower.contains("propos") || lower.contains("impl")))
+                && (lower.contains("cluster")
+                    || lower.contains("propos")
+                    || lower.contains("impl")))
         {
             let agent = "agent-kusanagi-tech-scout".to_string();
             let summary =
@@ -859,7 +864,8 @@ mod tests {
         let (agent, _) = GatekeeperStore::analyze_intent("opencode-leclerc: ajoute du café");
         assert_eq!(agent, "opencode-leclerc");
 
-        let (agent, _) = GatekeeperStore::analyze_intent("antigravity-mail: résume les mails d'hier");
+        let (agent, _) =
+            GatekeeperStore::analyze_intent("antigravity-mail: résume les mails d'hier");
         assert_eq!(agent, "antigravity-mail");
 
         let (agent, _) = GatekeeperStore::analyze_intent("opencode-mail: résume les mails d'hier");
@@ -1036,10 +1042,22 @@ mod tests {
             "C123:1700.1"
         );
 
-        assert_eq!(GatekeeperStore::parse_validation("Oui !"), UserValidationIntent::Yes);
-        assert_eq!(GatekeeperStore::parse_validation("d'accord."), UserValidationIntent::Yes);
-        assert_eq!(GatekeeperStore::parse_validation("Non"), UserValidationIntent::No);
-        assert_eq!(GatekeeperStore::parse_validation("Annuler!"), UserValidationIntent::Stop);
+        assert_eq!(
+            GatekeeperStore::parse_validation("Oui !"),
+            UserValidationIntent::Yes
+        );
+        assert_eq!(
+            GatekeeperStore::parse_validation("d'accord."),
+            UserValidationIntent::Yes
+        );
+        assert_eq!(
+            GatekeeperStore::parse_validation("Non"),
+            UserValidationIntent::No
+        );
+        assert_eq!(
+            GatekeeperStore::parse_validation("Annuler!"),
+            UserValidationIntent::Stop
+        );
         assert_eq!(
             GatekeeperStore::parse_validation("  fais plutôt un rebase "),
             UserValidationIntent::NewInstruction("fais plutôt un rebase".to_string())
@@ -1054,15 +1072,47 @@ mod tests {
         // Unrelated message does not trigger
         assert!(
             !store
-                .should_trigger("message", "bonjour tout le monde", "C999", "U1", Some("123.45"), false, None)
+                .should_trigger(
+                    "message",
+                    "bonjour tout le monde",
+                    "C999",
+                    "U1",
+                    Some("123.45"),
+                    false,
+                    None
+                )
                 .await
         );
 
         // DM, app_mention, keyword, media trigger
-        assert!(store.should_trigger("message", "salut", "D12345", "U1", None, false, None).await);
-        assert!(store.should_trigger("app_mention", "salut", "C999", "U1", None, false, None).await);
-        assert!(store.should_trigger("message", "hey Aramaki check", "C999", "U1", None, false, None).await);
-        assert!(store.should_trigger("message", "", "C999", "U1", None, true, None).await);
+        assert!(
+            store
+                .should_trigger("message", "salut", "D12345", "U1", None, false, None)
+                .await
+        );
+        assert!(
+            store
+                .should_trigger("app_mention", "salut", "C999", "U1", None, false, None)
+                .await
+        );
+        assert!(
+            store
+                .should_trigger(
+                    "message",
+                    "hey Aramaki check",
+                    "C999",
+                    "U1",
+                    None,
+                    false,
+                    None
+                )
+                .await
+        );
+        assert!(
+            store
+                .should_trigger("message", "", "C999", "U1", None, true, None)
+                .await
+        );
 
         // Pending thread triggers, then stops triggering after removal
         store
