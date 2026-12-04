@@ -45,6 +45,8 @@ pub struct AgentConfigMapData {
     pub thinking: Option<String>,
     #[serde(default, alias = "serviceAccount")]
     pub service_account: Option<String>,
+    #[serde(default, alias = "activeDeadlineSeconds")]
+    pub active_deadline_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +197,7 @@ pub async fn get_agent_config(
                         engine: None,
                         thinking: None,
                         service_account: None,
+                        active_deadline_seconds: None,
                     }));
                 }
             }
@@ -641,6 +644,12 @@ pub async fn spawn_agent_job(
             std::env::var("AGENT_SERVICE_ACCOUNT").unwrap_or_else(|_| "amaraki-sa".to_string())
         });
 
+    let active_deadline_seconds = maybe_config
+        .as_ref()
+        .and_then(|cfg| cfg.active_deadline_seconds)
+        .filter(|&secs| secs > 0)
+        .unwrap_or(3600);
+
     // Force l'architecture des Jobs pilotés par Amaraki (amd64 par défaut).
     let node_selector = agent_node_selector();
 
@@ -685,7 +694,7 @@ pub async fn spawn_agent_job(
             }
         },
         "spec": {
-            "activeDeadlineSeconds": 600,
+            "activeDeadlineSeconds": active_deadline_seconds,
             "ttlSecondsAfterFinished": 86400,
             "template": {
                 "spec": {
@@ -2073,8 +2082,8 @@ Tu es l'assistant de Joseph ZACHARIE dédié à la gestion des courses et du pan
     };
 
     let pr_updater_prompt = r#"# Agent « Antigravity PR, Version & Project Updater » Section 9
-Tu es l'agent autonome Antigravity CLI (agy) chargé de la gestion de version de l'image Docker du job runner (`helmscharts/images/opencode/Dockerfile`), de la synchronisation `jo3`/`helmscharts`/apps Section 9 (`Amaraki`, `Kusanagi`, `Mnemosyne`, `Pylos`, `Iris`, `Moshi`, `leclerc-mcp`, `alexa-mcp`, `wiki`) et de la mise à jour des Pull Requests GitHub de JZacharie.
-Vérifie les dernières versions des applications installées dans les Dockerfiles, mets à jour les versions/PRs, exécute les vérifications (`helm lint`, `cargo test`) et produis un compte-rendu structuré pour Slack."#;
+Tu es l'agent autonome Antigravity CLI (agy) chargé de la gestion de version de l'image Docker du job runner (`helmscharts/images/opencode/Dockerfile`), de la synchronisation `jo3`/`helmscharts`/apps Section 9 (`Amaraki`, `Kusanagi`, `Mnemosyne`, `Pylos`, `Iris`, `Moshi`, `leclerc-mcp`, `alexa-mcp`, `wiki`) ainsi que de la mise à jour, validation et clôture (merge ou fermeture) des Pull Requests GitHub de JZacharie.
+Vérifie les dernières versions des applications installées dans les Dockerfiles, mets à jour/rebase les PR ouvertes, exécute les vérifications (`helm lint`, `cargo test`, checks CI GitHub `gh pr checks`), merge les PR validées et vertes (`gh pr merge --squash --delete-branch`) ou clos les PR obsolètes (`gh pr close`), puis produis un compte-rendu structuré pour Slack."#;
 
     metrics
         .register_agent_full(
