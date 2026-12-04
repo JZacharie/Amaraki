@@ -256,6 +256,24 @@ impl GatekeeperStore {
                     .to_string();
             return (agent, summary);
         }
+        if lower.contains("agent-issue-delivery")
+            || lower.contains("issue-delivery")
+            || lower.contains("issue prioris")
+            || lower.contains("prochaine issue")
+            || ((lower.contains("issue") || lower.contains("qa"))
+                && (lower.contains("une à une")
+                    || lower.contains("une a une")
+                    || lower.contains("bout en bout")
+                    || lower.contains("bout-en-bout")
+                    || lower.contains("valide en qa")
+                    || lower.contains("mise en prod")))
+        {
+            let agent = "agent-issue-delivery".to_string();
+            let summary =
+                "sélectionner 1 issue priorisée, la développer, la valider en QA (amaraki-qa), nettoyer et ouvrir la PR de mise en prod"
+                    .to_string();
+            return (agent, summary);
+        }
         if lower.contains("agent-daily-reporter")
             || lower.contains("daily-reporter")
             || lower.contains("quoi de neuf")
@@ -966,6 +984,11 @@ mod tests {
             "agent-dev-backend: implémente l'endpoint API sur Pylos",
         );
         assert_eq!(agent, "agent-dev-backend");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "agent-issue-delivery: prends l'issue prioritaire, valide en QA et ouvre la PR de mise en prod",
+        );
+        assert_eq!(agent, "agent-issue-delivery");
 
         let (agent, _) = GatekeeperStore::analyze_intent("lance un dev avec antigravity sur Pylos");
         assert_eq!(agent, "antigravity-dev");
