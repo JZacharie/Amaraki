@@ -344,6 +344,35 @@ pub fn agent_node_selector() -> serde_json::Map<String, serde_json::Value> {
         })
 }
 
+/// Builds a companion ConfigMap holding the full untruncated prompt and optional `aidlc-state.md`
+/// so agent Jobs are not constrained by the 4000-char CLI/env preview limit.
+pub fn build_job_context_configmap(
+    ns: &str,
+    job_id: &str,
+    prompt: &str,
+    aidlc_state_md: Option<&str>,
+) -> ConfigMap {
+    let mut data = std::collections::BTreeMap::new();
+    data.insert("prompt.txt".to_string(), prompt.to_string());
+    if let Some(state_md) = aidlc_state_md {
+        data.insert("aidlc-state.md".to_string(), state_md.to_string());
+    }
+
+    ConfigMap {
+        metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+            name: Some(format!("{}-context", job_id)),
+            namespace: Some(ns.to_string()),
+            labels: Some(std::collections::BTreeMap::from([(
+                "app.kubernetes.io/managed-by".to_string(),
+                "amaraki".to_string(),
+            )])),
+            ..Default::default()
+        },
+        data: Some(data),
+        ..Default::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_agent_job(
     client: &kube::Client,
@@ -354,6 +383,32 @@ pub async fn spawn_agent_job(
     channel: &str,
     thread_ts: &str,
     metrics: &MetricsStore,
+) -> Result<String, kube::Error> {
+    spawn_agent_job_with_context(
+        client,
+        ns,
+        agent_runner_image,
+        agent_name,
+        prompt,
+        channel,
+        thread_ts,
+        metrics,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_agent_job_with_context(
+    client: &kube::Client,
+    ns: &str,
+    agent_runner_image: &str,
+    agent_name: &str,
+    prompt: &str,
+    channel: &str,
+    thread_ts: &str,
+    metrics: &MetricsStore,
+    aidlc_state_md: Option<&str>,
 ) -> Result<String, kube::Error> {
     let jobs: Api<Job> = Api::namespaced(client.clone(), ns);
     let short_uuid = &uuid::Uuid::new_v4().to_string()[..8];
@@ -371,13 +426,28 @@ pub async fn spawn_agent_job(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "Gemini 4 Hydrogen (Medium)".to_string());
 
-    // Limitation de la taille du prompt (compatible UTF-8, maîtrise des tokens)
+    // Env preview capped at 4000 chars for logs; full prompt & aidlc-state.md are mounted via ConfigMap
+    let needs_context_cm = prompt.chars().count() > 4000 || aidlc_state_md.is_some();
     let bounded_prompt = if prompt.chars().count() > 4000 {
         let truncated: String = prompt.chars().take(3950).collect();
-        format!("{}... [contexte plafonné à 4000 caractères]", truncated)
+        format!(
+            "{}... [aperçu tronqué ; prompt complet dans /etc/agent/context/prompt.txt]",
+            truncated
+        )
     } else {
         prompt.to_string()
     };
+
+    if needs_context_cm {
+        let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), ns);
+        let cm = build_job_context_configmap(ns, &job_id, prompt, aidlc_state_md);
+        if let Err(e) = cm_api.create(&kube::api::PostParams::default(), &cm).await {
+            warn!(
+                "[K8S] ⚠️ Impossible de créer le ConfigMap de contexte '{}-context': {}",
+                job_id, e
+            );
+        }
+    }
 
     // Plafond d'itérations (jusqu'à 15 tours pour les agents de dev et de mise à jour de PR)
     let max_iterations = maybe_config
@@ -665,6 +735,21 @@ pub async fn spawn_agent_job(
         }
     })];
 
+    if needs_context_cm {
+        volume_mounts.push(json!({
+            "name": "agent-context",
+            "mountPath": "/etc/agent/context",
+            "readOnly": true
+        }));
+        volumes.push(json!({
+            "name": "agent-context",
+            "configMap": {
+                "name": format!("{}-context", job_id),
+                "optional": true
+            }
+        }));
+    }
+
     if is_antigravity {
         let auth_pvc = std::env::var("ANTIGRAVITY_AUTH_PVC")
             .unwrap_or_else(|_| "antigravity-auth-pvc".to_string());
@@ -717,6 +802,10 @@ pub async fn spawn_agent_job(
                             r#"
 TS_START=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 SEC_START=$(date +%s)
+if [ -f /etc/agent/context/prompt.txt ]; then
+  USER_PROMPT=$(cat /etc/agent/context/prompt.txt)
+  export USER_PROMPT
+fi
 echo "================================================================================"
 echo "[$TS_START] [AGENT_INIT] 🚀 Démarrage de l'agent Section 9"
 echo "[$TS_START] [AGENT_META] name=\"${AGENT_NAME:-unknown}\" | model=\"${AGENT_MODEL:-unknown}\" | job_id=\"${AMARAKI_JOB_ID:-${ARAMAKI_JOB_ID:-unknown}}\""
@@ -847,6 +936,9 @@ export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 # fournit /home/developer mais pas ce dossier : le serveur MCP filesystem refuse
 # de demarrer si la racine declaree en argument n'existe pas.
 mkdir -p "$HOME/workspace"
+if [ -f /etc/agent/context/aidlc-state.md ]; then
+  cp /etc/agent/context/aidlc-state.md "$HOME/workspace/aidlc-state.md" 2>/dev/null || true
+fi
 if command -v git >/dev/null 2>&1 && [ ! -d "$HOME/workspace/.git" ]; then
   git init -q "$HOME/workspace" >/dev/null 2>&1 || true
 fi
@@ -2754,6 +2846,22 @@ Erreur réseau lors de l'appel MCP.\n\
         assert_eq!(
             agy["mcpServers"]["openobserve"]["headers"]["Authorization"],
             "Basic dXNlcjpwYXNz"
+        );
+    }
+
+    #[test]
+    fn test_build_job_context_configmap_preserves_long_prompt_and_aidlc_state() {
+        let long_prompt = "A".repeat(8500);
+        let state_md = "# AI-DLC Workflow State\n- Phase: construction\n";
+        let cm = build_job_context_configmap("amaraki", "job-123", &long_prompt, Some(state_md));
+
+        assert_eq!(cm.metadata.name.as_deref(), Some("job-123-context"));
+        assert_eq!(cm.metadata.namespace.as_deref(), Some("amaraki"));
+        let data = cm.data.expect("ConfigMap data should exist");
+        assert_eq!(data.get("prompt.txt").map(|s| s.len()), Some(8500));
+        assert_eq!(
+            data.get("aidlc-state.md").map(String::as_str),
+            Some(state_md)
         );
     }
 }
