@@ -267,6 +267,97 @@ impl MnemosyneClient {
             }
         });
     }
+
+    /// Persists an AI-DLC workflow transition decision to Mnemosyne (`/api/v1/decisions`).
+    pub fn record_workflow_decision(&self, wf: &crate::workflow::Workflow, event_type: &str) {
+        let payload = serde_json::json!({
+            "decision_type": "aidlc_workflow",
+            "description": format!(
+                "Workflow '{}' ({}) phase={} status={} agent={}",
+                wf.id, event_type, wf.phase.as_str(), wf.status.as_str(), wf.agent_name
+            ),
+            "rationale": wf.pending_gate.as_ref().map(|g| g.reason.clone()),
+            "wave": "Section 9 AI-DLC",
+            "status": wf.status.as_str(),
+            "decided_by": "amaraki",
+            "event_type": event_type,
+            "workflow_id": wf.id,
+            "agent_name": wf.agent_name,
+        });
+        self.record_decision(payload);
+    }
+
+    /// Persists a serialized workflow snapshot to Mnemosyne (`/api/v1/memories`) asynchronously.
+    pub fn save_workflow_state(&self, wf: &crate::workflow::Workflow) {
+        let client = self.decision_client.clone();
+        let target_url = format!("{}/api/v1/memories", self.base_url);
+        let api_key = self.api_key.clone();
+        let content = match serde_json::to_string(wf) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let payload = serde_json::json!({
+            "title": format!("aidlc-workflow:{}", wf.id),
+            "content": content,
+            "type": "aidlc_workflow_state",
+            "tags": ["aidlc-workflow", wf.id, wf.session_key, wf.status.as_str()],
+            "metadata": {
+                "workflow_id": wf.id,
+                "session_key": wf.session_key,
+                "phase": wf.phase.as_str(),
+                "status": wf.status.as_str(),
+            }
+        });
+
+        tokio::spawn(async move {
+            let mut req = client.post(&target_url).json(&payload);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            if let Err(e) = req.send().await {
+                debug!(
+                    "[MNEMOSYNE] Persistance workflow {} ignorée (Mnemosyne indisponible: {})",
+                    target_url, e
+                );
+            }
+        });
+    }
+
+    /// Loads persisted AI-DLC workflow snapshots from Mnemosyne (`/api/v1/search?q=aidlc-workflow&limit=50`).
+    pub async fn load_workflow_states(&self) -> Vec<crate::workflow::Workflow> {
+        let search_url = format!("{}/api/v1/search?q=aidlc-workflow&limit=50", self.base_url);
+        let mut req = self.decision_client.get(&search_url);
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+
+        let Ok(resp) = req.send().await else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            return Vec::new();
+        };
+
+        let mut latest_by_id: std::collections::HashMap<String, crate::workflow::Workflow> =
+            std::collections::HashMap::new();
+        for item in extract_candidates(&body) {
+            if let Some(content) = item.get("content").and_then(|v| v.as_str()) {
+                if let Ok(wf) = serde_json::from_str::<crate::workflow::Workflow>(content) {
+                    let replace = latest_by_id
+                        .get(&wf.id)
+                        .map(|existing| wf.updated_at > existing.updated_at)
+                        .unwrap_or(true);
+                    if replace {
+                        latest_by_id.insert(wf.id.clone(), wf);
+                    }
+                }
+            }
+        }
+        latest_by_id.into_values().collect()
+    }
 }
 
 fn extract_candidates(body: &serde_json::Value) -> Vec<&serde_json::Value> {

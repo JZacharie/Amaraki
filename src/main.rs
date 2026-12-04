@@ -24,15 +24,18 @@ mod slack;
 mod tts;
 mod web;
 mod webhook;
+mod workflow;
 
 use auth::{require_auth_middleware, AuthConfig};
-use gatekeeper::GatekeeperStore;
+use gatekeeper::{GatekeeperStore, PendingValidation, UserValidationIntent};
 use metrics::MetricsStore;
+use mnemosyne::MnemosyneClient;
 use opentelemetry::trace::TracerProvider as _;
 use slack::SlackNotifier;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use tts::GradiumTts;
 use web::WebState;
+use workflow::{CreateWorkflowInput, GateDecision, WorkflowStatus, WorkflowStore};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -44,6 +47,8 @@ pub struct AppState {
     pub slack_notifier: Arc<SlackNotifier>,
     pub gatekeeper: Arc<GatekeeperStore>,
     pub gradium_tts: Arc<GradiumTts>,
+    pub mnemosyne: Arc<MnemosyneClient>,
+    pub workflows: Arc<WorkflowStore>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -152,6 +157,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gradium_tts = Arc::new(GradiumTts::new());
     let agent_registry = Arc::new(routes::agents::AgentRegistry::new());
     let mnemosyne_client = Arc::new(mnemosyne::MnemosyneClient::new());
+    let workflow_store = Arc::new(WorkflowStore::new(Some(mnemosyne_client.clone())));
+    workflow_store.hydrate_from_mnemosyne().await;
+
+    // Restaure les gates HITL en attente dans GatekeeperStore après redémarrage du pod
+    for wf in workflow_store.list().await {
+        if wf.status == WorkflowStatus::AwaitingHitl {
+            if let Some(ref gate) = wf.pending_gate {
+                gatekeeper
+                    .set_pending(
+                        wf.session_key.clone(),
+                        PendingValidation {
+                            channel: wf.channel.clone(),
+                            thread_ts: wf.thread_ts.clone(),
+                            user: wf.user.clone(),
+                            agent_name: wf.agent_name.clone(),
+                            action_summary: gate.action_summary.clone(),
+                            full_prompt: wf.instruction.clone(),
+                            awaiting_clarification: false,
+                            created_at: gate.requested_at,
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+
     let trigger_state = Arc::new(routes::trigger::TriggerState::new(
         k8s_client.clone(),
         namespace.clone(),
@@ -162,6 +193,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mnemosyne_client.clone(),
     ));
 
+    let workflow_api_state = Arc::new(routes::workflows::WorkflowApiState {
+        store: workflow_store.clone(),
+        mnemosyne: mnemosyne_client.clone(),
+        k8s_client: k8s_client.clone(),
+        namespace: namespace.clone(),
+        agent_runner_image: agent_runner_image.clone(),
+        metrics: metrics.clone(),
+        slack_notifier: slack_notifier.clone(),
+        gradium_tts: gradium_tts.clone(),
+    });
+
     let state = Arc::new(AppState {
         k8s_client: k8s_client.clone(),
         namespace: namespace.clone(),
@@ -171,6 +213,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         slack_notifier: slack_notifier.clone(),
         gatekeeper: gatekeeper.clone(),
         gradium_tts: gradium_tts.clone(),
+        mnemosyne: mnemosyne_client.clone(),
+        workflows: workflow_store.clone(),
     });
 
     let web_state = Arc::new(WebState {
@@ -235,6 +279,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
+    // 1d. Routes AI-DLC Workflows & Bolts (/api/v1/workflows protégées par authentification)
+    let auth_wf_clone = auth.clone();
+    let workflow_routes = routes::workflows::router(workflow_api_state).route_layer(
+        middleware::from_fn(move |req, next| {
+            let auth = auth_wf_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }),
+    );
+
     // 2. Routes publiques & endpoints d'ingestion/métriques
     let public_routes = Router::new()
         .route("/health", get(|| async { "OK - Amaraki active" }))
@@ -267,6 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(protected_routes)
         .merge(agent_registry_routes)
         .merge(trigger_routes)
+        .merge(workflow_routes)
         .layer(middleware::from_fn(move |req, next| {
             let auth = auth_log_clone.clone();
             auth::access_log_middleware(auth, req, next)
@@ -491,6 +545,102 @@ fn strip_slack_mentions(text: &str) -> String {
     result.trim().to_string()
 }
 
+async fn evaluate_and_create_workflow(
+    state: &Arc<AppState>,
+    channel: &str,
+    thread_id: &str,
+    user: Option<&str>,
+    session_key: &str,
+    instruction_text: &str,
+) -> Option<(String, String, String, Option<String>, Option<String>)> {
+    let selection = state
+        .mnemosyne
+        .consult_for_task(instruction_text, None)
+        .await;
+    if !selection.allowed {
+        state
+            .mnemosyne
+            .record_selection_decision(None, instruction_text, &selection);
+        let deny_msg = format!(
+            "⛔ *Chef Amaraki* : Exécution refusée par la politique Mnemosyne pour *{}* ({}).",
+            selection.agent_name,
+            selection
+                .reason
+                .as_deref()
+                .unwrap_or("sensibilité restreinte")
+        );
+        state
+            .slack_notifier
+            .post_message(channel, &deny_msg, Some(thread_id))
+            .await;
+        state.metrics.record_request(false);
+        return None;
+    }
+
+    let wf = state
+        .workflows
+        .create_workflow(CreateWorkflowInput {
+            session_key: session_key.to_string(),
+            channel: channel.to_string(),
+            thread_ts: thread_id.to_string(),
+            user: user.map(ToString::to_string),
+            agent_name: selection.agent_name.clone(),
+            instruction: instruction_text.to_string(),
+            sensitivity_level: selection.sensitivity_level.clone(),
+            action_summary: selection.action_summary.clone(),
+            custom_bolts: None,
+        })
+        .await;
+    state
+        .mnemosyne
+        .record_workflow_decision(&wf, "workflow_created");
+
+    if wf.status == WorkflowStatus::AwaitingHitl {
+        let reason = wf
+            .pending_gate
+            .as_ref()
+            .map(|g| g.reason.clone())
+            .unwrap_or_else(|| "Validation HITL requise".to_string());
+        state
+            .gatekeeper
+            .set_pending(
+                session_key.to_string(),
+                PendingValidation {
+                    channel: channel.to_string(),
+                    thread_ts: thread_id.to_string(),
+                    user: user.map(ToString::to_string),
+                    agent_name: wf.agent_name.clone(),
+                    action_summary: selection.action_summary.clone(),
+                    full_prompt: instruction_text.to_string(),
+                    awaiting_clarification: false,
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await;
+        let gate_msg = format!(
+            "🛡️ *Gate HITL AI-DLC* (workflow `{}`)\n• *Agent* : *{}*\n• *Sensibilité* : `{}`\n• *Raison* : {}\n• *Action* : _{}_\n\nRépondez *Oui* pour lancer la phase Construction, *Non* pour refuser ou *Stop* pour abandonner.",
+            wf.id,
+            wf.agent_name,
+            selection.sensitivity_level,
+            reason,
+            selection.action_summary
+        );
+        state
+            .slack_notifier
+            .post_message(channel, &gate_msg, Some(thread_id))
+            .await;
+        return None;
+    }
+
+    Some((
+        selection.agent_name,
+        selection.action_summary,
+        instruction_text.to_string(),
+        Some(wf.id),
+        Some(wf.state_markdown),
+    ))
+}
+
 async fn process_agent_request(
     state: Arc<AppState>,
     event: SlackEventDetail,
@@ -574,8 +724,138 @@ async fn process_agent_request(
     }
     instruction_text = cleaned;
 
-    // 2. Déclenchement direct et immédiat de l'agent (sans demande de validation Oui/Non)
-    let (agent_name, action_summary) = GatekeeperStore::analyze_intent(&instruction_text);
+    // 2. Unification Slack + Mnemosyne + Gates HITL (AI-DLC Inception -> Gate -> Construction)
+    let session_key = GatekeeperStore::make_key(&event.channel, Some(&thread_id));
+    let mut active_workflow = state
+        .workflows
+        .find_awaiting_gate_by_session(&session_key)
+        .await;
+    let pending_gate = state.gatekeeper.get_pending(&session_key).await;
+
+    let (agent_name, action_summary, effective_instruction, workflow_id, aidlc_state_md) =
+        if active_workflow.is_some() || pending_gate.is_some() {
+            match GatekeeperStore::parse_validation(&instruction_text) {
+                UserValidationIntent::Yes => {
+                    state.gatekeeper.remove_pending(&session_key).await;
+                    if let Some(wf) = active_workflow.take() {
+                        match state
+                            .workflows
+                            .resolve_gate(&wf.id, GateDecision::Approve)
+                            .await
+                        {
+                            Ok(resumed) => {
+                                let msg = format!(
+                                    "✅ *Gate HITL validé* (workflow `{}`) : reprise en phase `{}` pour *{}*...",
+                                    resumed.id,
+                                    resumed.phase.as_str(),
+                                    resumed.agent_name
+                                );
+                                state
+                                    .slack_notifier
+                                    .post_message(&event.channel, &msg, Some(&thread_id))
+                                    .await;
+                                (
+                                    resumed.agent_name.clone(),
+                                    wf.pending_gate
+                                        .map(|g| g.action_summary)
+                                        .unwrap_or_else(|| "action validée".to_string()),
+                                    resumed.instruction.clone(),
+                                    Some(resumed.id.clone()),
+                                    Some(resumed.state_markdown.clone()),
+                                )
+                            }
+                            Err(e) => {
+                                warn!("[WORKFLOW] ⚠️ Erreur reprise gate '{}': {}", wf.id, e);
+                                return Ok(());
+                            }
+                        }
+                    } else if let Some(pending) = pending_gate {
+                        (
+                            pending.agent_name,
+                            pending.action_summary,
+                            pending.full_prompt,
+                            None,
+                            None,
+                        )
+                    } else {
+                        return Ok(());
+                    }
+                }
+                UserValidationIntent::No => {
+                    state.gatekeeper.remove_pending(&session_key).await;
+                    if let Some(wf) = active_workflow.take() {
+                        let _ = state
+                            .workflows
+                            .resolve_gate(&wf.id, GateDecision::Reject)
+                            .await;
+                    }
+                    state
+                        .slack_notifier
+                        .post_message(
+                            &event.channel,
+                            "🛑 *Gate HITL refusé* : l'action a été annulée conformément à votre décision.",
+                            Some(&thread_id),
+                        )
+                        .await;
+                    return Ok(());
+                }
+                UserValidationIntent::Stop => {
+                    state.gatekeeper.remove_pending(&session_key).await;
+                    if let Some(wf) = active_workflow.take() {
+                        let _ = state
+                            .workflows
+                            .resolve_gate(&wf.id, GateDecision::Abort)
+                            .await;
+                    }
+                    state
+                        .slack_notifier
+                        .post_message(
+                            &event.channel,
+                            "⏹️ *Workflow interrompu* : exécution arrêtée à votre demande.",
+                            Some(&thread_id),
+                        )
+                        .await;
+                    return Ok(());
+                }
+                UserValidationIntent::NewInstruction(new_instr) => {
+                    state.gatekeeper.remove_pending(&session_key).await;
+                    if let Some(wf) = active_workflow.take() {
+                        let _ = state
+                            .workflows
+                            .resolve_gate(&wf.id, GateDecision::Abort)
+                            .await;
+                    }
+                    match evaluate_and_create_workflow(
+                        &state,
+                        &event.channel,
+                        &thread_id,
+                        event.user.as_deref(),
+                        &session_key,
+                        &new_instr,
+                    )
+                    .await
+                    {
+                        Some(res) => res,
+                        None => return Ok(()),
+                    }
+                }
+            }
+        } else {
+            match evaluate_and_create_workflow(
+                &state,
+                &event.channel,
+                &thread_id,
+                event.user.as_deref(),
+                &session_key,
+                &instruction_text,
+            )
+            .await
+            {
+                Some(res) => res,
+                None => return Ok(()),
+            }
+        };
+    instruction_text = effective_instruction;
 
     let user_str = event.user.as_deref().unwrap_or("inconnu");
     let is_joe = state.slack_notifier.is_joe_user(user_str).await;
@@ -642,7 +922,7 @@ async fn process_agent_request(
             return Ok(());
         }
 
-        match k8s::spawn_agent_job(
+        match k8s::spawn_agent_job_with_context(
             client,
             &state.namespace,
             &state.agent_runner_image,
@@ -651,10 +931,17 @@ async fn process_agent_request(
             &event.channel,
             &thread_id,
             &state.metrics,
+            aidlc_state_md.as_deref(),
         )
         .await
         {
             Ok(job_id) => {
+                if let Some(ref wf_id) = workflow_id {
+                    let _ = state
+                        .workflows
+                        .attach_job_to_current_bolt(wf_id, &job_id)
+                        .await;
+                }
                 let success_msg = format!(
                     "✅ *Job K8s créé* : `{}`\n• *Agent* : *{}*\n• *Namespace* : `{}`\nL'agent exécute sa mission...",
                     job_id, agent_name, state.namespace
@@ -791,5 +1078,106 @@ mod tests {
             url_private: None,
         };
         assert!(!is_audio_or_video_file(&txt));
+    }
+
+    #[tokio::test]
+    async fn test_slack_process_agent_request_consults_mnemosyne_and_enforces_hitl_gate() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/search",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "results": [{
+                            "agent_name": "opencode-cluster-remediator",
+                            "description": "Corriger le cluster",
+                            "sensitivity_level": "high",
+                            "allowed": true
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/decisions",
+                post(|| async { Json(serde_json::json!({ "status": "ok" })) }),
+            )
+            .route(
+                "/api/v1/memories",
+                post(|| async { Json(serde_json::json!({ "status": "ok" })) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+        let mock_url = format!("http://{}", addr);
+
+        let state_path =
+            std::env::temp_dir().join(format!("amaraki-slack-hitl-{}.json", uuid::Uuid::new_v4()));
+        let mnemosyne = Arc::new(MnemosyneClient::with_url_and_timeout(
+            &mock_url,
+            std::time::Duration::from_millis(200),
+        ));
+        let workflows = Arc::new(WorkflowStore::with_state_path(
+            state_path.clone(),
+            Some(mnemosyne.clone()),
+        ));
+
+        let app_state = Arc::new(AppState {
+            k8s_client: None,
+            namespace: "amaraki-qa".to_string(),
+            agent_runner_image: "ghcr.io/jzacharie/opencode:latest".to_string(),
+            metrics: Arc::new(MetricsStore::new()),
+            auth: Arc::new(AuthConfig::from_env()),
+            slack_notifier: Arc::new(SlackNotifier::new()),
+            gatekeeper: Arc::new(GatekeeperStore::new()),
+            gradium_tts: Arc::new(GradiumTts::new()),
+            mnemosyne,
+            workflows: workflows.clone(),
+        });
+
+        // 1. Initial Slack message triggers Mnemosyne & pauses on HITL gate
+        let ev1 = SlackEventDetail {
+            r#type: "app_mention".to_string(),
+            channel: "C_AI".to_string(),
+            user: Some("U_JOE".to_string()),
+            text: Some("<@AMARAKI> Déploie le correctif en prod".to_string()),
+            ts: "1700.10".to_string(),
+            thread_ts: None,
+            files: vec![],
+            bot_id: None,
+            subtype: None,
+        };
+        process_agent_request(app_state.clone(), ev1).await.unwrap();
+
+        let paused = workflows
+            .find_awaiting_gate_by_session("C_AI:1700.10")
+            .await
+            .expect("Workflow should be paused on HITL gate");
+        assert_eq!(paused.agent_name, "opencode-cluster-remediator");
+        assert_eq!(paused.status, WorkflowStatus::AwaitingHitl);
+
+        // 2. Reply "Oui" in thread -> resumes workflow & spawns simulated execution
+        let ev2 = SlackEventDetail {
+            r#type: "message".to_string(),
+            channel: "C_AI".to_string(),
+            user: Some("U_JOE".to_string()),
+            text: Some("Oui".to_string()),
+            ts: "1700.11".to_string(),
+            thread_ts: Some("1700.10".to_string()),
+            files: vec![],
+            bot_id: None,
+            subtype: None,
+        };
+        process_agent_request(app_state.clone(), ev2).await.unwrap();
+
+        let resumed = workflows.get(&paused.id).await.unwrap();
+        assert_eq!(resumed.status, WorkflowStatus::Active);
+        assert_eq!(resumed.phase, workflow::WorkflowPhase::Construction);
+
+        let _ = std::fs::remove_file(&state_path);
     }
 }
