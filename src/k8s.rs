@@ -970,17 +970,29 @@ if [ -n "$AGENT_SKILLS" ]; then
   TS_SKILL=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   echo "[$TS_SKILL] [SKILLS_INIT] 🧩 Import des skills spécifiés ($AGENT_SKILLS)..."
   mkdir -p ~/.agents/skills ~/.config/opencode/skills
+  export NPM_CONFIG_UPDATE_NOTIFIER=false
   for skill in $AGENT_SKILLS; do
     case "$skill" in
       findskill|find-skills)
         target_skill="vercel-labs/skills@find-skills"
+        skill_dir_name="find-skills"
         ;;
       *)
         target_skill="$skill"
+        skill_dir_name="${skill##*@}"
+        skill_dir_name="${skill_dir_name##*/}"
         ;;
     esac
-    echo "[$TS_SKILL] [SKILLS_INSTALL] Installation du skill via skills.sh : $target_skill"
-    npx -y skills add "$target_skill" -y -g 2>&1 || npx -y skills add "$target_skill" -y 2>&1 || echo "⚠️ Avertissement : échec de l'import du skill $target_skill"
+    if [ -d "$HOME/.agents/skills/$skill_dir_name" ] || [ -d "$HOME/.config/opencode/skills/$skill_dir_name" ]; then
+      echo "[$TS_SKILL] [SKILLS_CACHE] ✅ Skill '$skill_dir_name' déjà présent dans l'image"
+    else
+      echo "[$TS_SKILL] [SKILLS_INSTALL] Installation du skill via skills.sh : $target_skill"
+      if command -v skills >/dev/null 2>&1; then
+        skills add "$target_skill" -y -g -a antigravity -a gemini-cli -a opencode 2>&1 || skills add "$target_skill" -y -a antigravity -a gemini-cli -a opencode 2>&1 || echo "⚠️ Avertissement : échec de l'import du skill $target_skill"
+      else
+        npx -y skills add "$target_skill" -y -g -a antigravity -a gemini-cli -a opencode 2>&1 || npx -y skills add "$target_skill" -y -a antigravity -a gemini-cli -a opencode 2>&1 || echo "⚠️ Avertissement : échec de l'import du skill $target_skill"
+      fi
+    fi
   done
 fi
 
