@@ -256,6 +256,25 @@ impl GatekeeperStore {
                     .to_string();
             return (agent, summary);
         }
+        if lower.contains("agent-product-owner")
+            || lower.contains("product-owner")
+            || lower.contains("product owner")
+            || ((lower.contains("issue") || lower.contains("backlog") || lower.contains("priorit"))
+                && (lower.contains("prioris")
+                    || lower.contains("classifi")
+                    || lower.contains("triage")
+                    || lower.contains("organis")
+                    || lower.contains("statut")
+                    || lower.contains("cross-projet")
+                    || lower.contains("dépendance")
+                    || lower.contains("dependance")))
+        {
+            let agent = "agent-product-owner".to_string();
+            let summary =
+                "analyser, prioriser par dépendances, classifier et rafraîchir le statut des issues cross-projets JZacharie"
+                    .to_string();
+            return (agent, summary);
+        }
         if lower.contains("agent-kusanagi-tech-scout")
             || lower.contains("kusanagi-tech-scout")
             || lower.contains("tech-scout")
@@ -877,6 +896,16 @@ mod tests {
             "regarde les news de kusanagi et propose des nouveautés à tester dans le cluster",
         );
         assert_eq!(agent, "agent-kusanagi-tech-scout");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "agent-product-owner: priorise et classifie les issues cross-projets JZacharie",
+        );
+        assert_eq!(agent, "agent-product-owner");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "fais un triage du backlog et identifie les priorités des issues avec leurs dépendances",
+        );
+        assert_eq!(agent, "agent-product-owner");
 
         let (agent, _) = GatekeeperStore::analyze_intent("lance un dev avec antigravity sur Pylos");
         assert_eq!(agent, "antigravity-dev");

@@ -2148,6 +2148,21 @@ Tu disposes de `~/workspace/jo3`, `~/workspace/helmscharts`, `~/workspace/wiki` 
             Some(default_agy_repos()),
         )
         .await;
+
+    metrics
+        .register_agent_full(
+            "agent-product-owner",
+            "Gemini 4 Hydrogen (Medium)",
+            "Product Owner cross-projets Section 9 : triage, classification, priorisation par dépendances et rafraîchissement de statut des issues sur tous les dépôts JZacharie",
+            vec!["git".to_string(), "gh".to_string(), "openobserve".to_string(), "kubernetes-mcp".to_string()],
+            Some("Product Owner technique autonome cross-projets JZacharie : identifie, priorise par dépendances, classifie et rafraîchit le statut des issues GitHub.".to_string()),
+            None,
+            Some(12),
+            std::collections::HashMap::new(),
+            Some(vec!["find-skills".to_string()]),
+            Some(default_agy_repos()),
+        )
+        .await;
 }
 
 #[cfg(test)]
