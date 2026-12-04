@@ -319,7 +319,10 @@ fn evaluate_item_policy(item: &serde_json::Value) -> (bool, String, Option<Strin
     let sensitivity = item
         .get("sensitivity_level")
         .or_else(|| item.get("sensitivity"))
-        .or_else(|| item.get("metadata").and_then(|m| m.get("sensitivity_level")))
+        .or_else(|| {
+            item.get("metadata")
+                .and_then(|m| m.get("sensitivity_level"))
+        })
         .and_then(|v| v.as_str())
         .unwrap_or("internal")
         .trim()
@@ -381,7 +384,11 @@ fn url_encode_query(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{extract::State, routing::{get, post}, Json, Router};
+    use axum::{
+        extract::State,
+        routing::{get, post},
+        Json, Router,
+    };
     use std::sync::Arc;
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -484,8 +491,7 @@ mod tests {
             ]
         });
         // Sleep 300ms while timeout is 100ms
-        let base_url =
-            spawn_mock_mnemosyne(mock_resp, Duration::from_millis(300), decisions).await;
+        let base_url = spawn_mock_mnemosyne(mock_resp, Duration::from_millis(300), decisions).await;
         let client = MnemosyneClient::with_url_and_timeout(base_url, Duration::from_millis(100));
 
         let res = client
@@ -514,7 +520,8 @@ mod tests {
         assert!(fallback.allowed);
 
         // Now test decision recording on live mock
-        let live_client = MnemosyneClient::with_url_and_timeout(base_url, Duration::from_millis(150));
+        let live_client =
+            MnemosyneClient::with_url_and_timeout(base_url, Duration::from_millis(150));
         live_client.record_selection_decision(
             Some("job-123"),
             "vérifie mon panier leclerc",

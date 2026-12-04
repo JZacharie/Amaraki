@@ -128,7 +128,9 @@ impl AgentRegistry {
         // Fire-and-forget sync to Mnemosyne
         let client = self.http_client.clone();
         let target_url = format!("{}/api/v1/actors", self.mnemosyne_url);
-        let api_key = std::env::var("AMARAKI_API_KEY").ok().filter(|k| !k.is_empty());
+        let api_key = std::env::var("AMARAKI_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty());
         let reg_clone = registration.clone();
         tokio::spawn(async move {
             let mut req = client.post(&target_url).json(&reg_clone);
@@ -200,9 +202,7 @@ pub async fn register_agent_handler(
         .into_response()
 }
 
-pub async fn list_agents_handler(
-    State(registry): State<Arc<AgentRegistry>>,
-) -> impl IntoResponse {
+pub async fn list_agents_handler(State(registry): State<Arc<AgentRegistry>>) -> impl IntoResponse {
     let agents = registry.list().await;
     Json(serde_json::json!({
         "status": "ok",
@@ -250,7 +250,11 @@ pub struct RoutingDecision {
 }
 
 /// Evaluates Pylos vs direct cloud routing based on `sensitivity_level` (Wave 3 — Issue #6).
-pub fn evaluate_pylos_routing(agent: &str, sensitivity_level: &str, pylos_url: &str) -> RoutingDecision {
+pub fn evaluate_pylos_routing(
+    agent: &str,
+    sensitivity_level: &str,
+    pylos_url: &str,
+) -> RoutingDecision {
     let norm = sensitivity_level.trim().to_ascii_lowercase();
     let (target, mode, reason) = match norm.as_str() {
         "high" | "critical" | "secret" | "restricted" => (
@@ -473,10 +477,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(r2["agent"]["registered_at"], initial_registered_at);
-        assert_eq!(
-            r2["agent"]["url"],
-            "http://tachikoma-v2.section9.svc:3000"
-        );
+        assert_eq!(r2["agent"]["url"], "http://tachikoma-v2.section9.svc:3000");
         assert_eq!(r2["agent"]["sensitivity_level"], "medium");
 
         // Still only 1 entry in registry
