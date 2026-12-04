@@ -1196,6 +1196,62 @@ SEC_END=$(date +%s)
 TS_END=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 DURATION=$((SEC_END - SEC_START))
 
+SEC_START="$SEC_START" TS_END="$TS_END" python3 -c "
+import glob, json, os
+
+sec_start = int(os.environ.get('SEC_START', '0') or '0')
+ts_end = os.environ.get('TS_END', '')
+brain_dir = os.path.expanduser('~/.gemini/antigravity/brain')
+patterns = [
+    os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript.jsonl'),
+    os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript_full.jsonl'),
+]
+files = []
+for pat in patterns[:1]:
+    files.extend(glob.glob(pat))
+
+input_tok = 0
+cache_tok = 0
+output_tok = 0
+llm_calls = 0
+models = set()
+
+for fp in files:
+    try:
+        if sec_start and os.path.getmtime(fp) < sec_start - 5:
+            continue
+        with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if ev.get('type') == 'PLANNER_RESPONSE' or ('input_tokens' in ev or 'output_tokens' in ev):
+                    i = int(ev.get('input_tokens') or 0)
+                    c = int(ev.get('cache_read_tokens') or 0)
+                    o = int(ev.get('output_tokens') or 0)
+                    if i or c or o:
+                        input_tok += i
+                        cache_tok += c
+                        output_tok += o
+                        llm_calls += 1
+                    m = ev.get('model')
+                    if m:
+                        models.add(str(m))
+    except Exception:
+        pass
+
+if llm_calls > 0:
+    total_tok = input_tok + cache_tok + output_tok
+    model_str = ','.join(sorted(models)) if models else os.environ.get('AGENT_MODEL', 'unknown')
+    print(f'[{ts_end}] [TOKEN_USAGE] 📊 input_tokens={input_tok} | cache_read_tokens={cache_tok} | output_tokens={output_tok} | total_tokens={total_tok} | llm_calls={llm_calls} | model=\"{model_str}\"')
+else:
+    print(f'[{ts_end}] [TOKEN_USAGE] 📊 input_tokens=0 | cache_read_tokens=0 | output_tokens=0 | total_tokens=0 | llm_calls=0 (aucun transcript local trouvé)')
+" 2>/dev/null || true
+
 echo "================================================================================"
 echo "[$TS_END] [AGENT_COMPLETED] 🏁 Fin d'exécution de l'agent"
 echo "[$TS_END] [PERF] Durée totale : ${DURATION}s | Code de sortie : ${EXIT_CODE}"
