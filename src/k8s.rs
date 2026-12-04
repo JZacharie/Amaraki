@@ -1084,16 +1084,82 @@ for path_str in ['~/.gemini/antigravity-cli/settings.json', '~/.config/antigravi
     fi
   }
 
+  exec_agy_with_stream() {
+    SEC_START="$SEC_START" python3 -u -c "
+import glob, json, os, signal, time
+from datetime import datetime, timezone
+
+sec_start = int(os.environ.get('SEC_START', '0') or '0')
+brain_dir = os.path.expanduser('~/.gemini/antigravity/brain')
+offsets = {}
+running = True
+
+def handle_stop(signum, frame):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, handle_stop)
+signal.signal(signal.SIGINT, handle_stop)
+
+def poll_once():
+    pattern = os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript.jsonl')
+    for fp in sorted(glob.glob(pattern)):
+        try:
+            if sec_start and os.path.getmtime(fp) < sec_start - 5:
+                continue
+            pos = offsets.get(fp, 0)
+            size = os.path.getsize(fp)
+            if size <= pos:
+                continue
+            with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+                f.seek(pos)
+                chunk = f.read()
+                offsets[fp] = f.tell()
+            for line in chunk.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                ts = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                ev_type = ev.get('type', '')
+                step = ev.get('step_index', '?')
+                if ev_type == 'PLANNER_RESPONSE':
+                    tools = [tc.get('name', '?') for tc in (ev.get('tool_calls') or []) if isinstance(tc, dict)]
+                    tools_str = ','.join(tools) if tools else 'final-response'
+                    i = int(ev.get('input_tokens') or 0)
+                    c = int(ev.get('cache_read_tokens') or 0)
+                    o = int(ev.get('output_tokens') or 0)
+                    print(f'[{ts}] [AGY_STEP] step={step} | tools={tools_str} | in={i} cache={c} out={o}', flush=True)
+                elif ev.get('error'):
+                    print(f'[{ts}] [AGY_ERR] step={step} | {ev.get(\"error\")}', flush=True)
+        except Exception:
+            pass
+
+while running:
+    poll_once()
+    time.sleep(0.5)
+poll_once()
+" &
+    WATCHER_PID=$!
+
+    rm -f "$STATUS_FILE"
+    ( run_agy_once; echo $? > "$STATUS_FILE" ) 2>&1 | tee "$TMP_LOG"
+    EXIT_CODE=$(cat "$STATUS_FILE" 2>/dev/null || echo 1)
+    rm -f "$STATUS_FILE"
+
+    kill -TERM "$WATCHER_PID" 2>/dev/null || true
+    wait "$WATCHER_PID" 2>/dev/null || true
+  }
+
   echo "[$TS_RUN] [AGENT_EXEC] Démarrage Antigravity avec le compte principal : $PRIMARY_ACC"
   apply_agy_account "$PRIMARY_ACC"
 
   TMP_LOG="/tmp/agy_run_$$.log"
   STATUS_FILE="/tmp/agy_status_$$"
-  rm -f "$STATUS_FILE"
-
-  ( run_agy_once; echo $? > "$STATUS_FILE" ) 2>&1 | tee "$TMP_LOG"
-  EXIT_CODE=$(cat "$STATUS_FILE" 2>/dev/null || echo 1)
-  rm -f "$STATUS_FILE"
+  exec_agy_with_stream
 
   IS_SATURATED=0
   if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded" "$TMP_LOG" 2>/dev/null; then
@@ -1105,10 +1171,7 @@ for path_str in ['~/.gemini/antigravity-cli/settings.json', '~/.config/antigravi
     echo "⚠️ [$TS_FALLBACK] [AGY_FALLBACK] Détection de saturation ou échec avec le compte principal $PRIMARY_ACC (exit code: $EXIT_CODE, saturé: $IS_SATURATED)."
     echo "🔄 [$TS_FALLBACK] [AGY_FALLBACK] Bascule automatique vers le compte de secours : $FALLBACK_ACC"
     apply_agy_account "$FALLBACK_ACC"
-    rm -f "$STATUS_FILE"
-    ( run_agy_once; echo $? > "$STATUS_FILE" ) 2>&1 | tee "$TMP_LOG"
-    EXIT_CODE=$(cat "$STATUS_FILE" 2>/dev/null || echo 1)
-    rm -f "$STATUS_FILE"
+    exec_agy_with_stream
   fi
   rm -f "$TMP_LOG"
 else
@@ -1723,6 +1786,10 @@ fn is_technical_noise_line(line: &str) -> bool {
     ) || (trimmed.starts_with('[') && trimmed.contains("Z]"))
         || trimmed.contains("[AGY_AUTH]")
         || trimmed.contains("[AGY_FALLBACK]")
+        || trimmed.contains("[AGY_STEP]")
+        || trimmed.contains("[AGY_ERR]")
+        || trimmed.contains("[TOKEN_USAGE]")
+        || trimmed.contains("[SKILLS_CACHE]")
         || trimmed.contains("[AGENT_FALLBACK]")
         || trimmed.contains("[GIT_PUSH_CHECK]")
         || trimmed.contains("[AGENT_EXEC]")
