@@ -256,6 +256,51 @@ impl GatekeeperStore {
                     .to_string();
             return (agent, summary);
         }
+        if lower.contains("agent-daily-reporter")
+            || lower.contains("daily-reporter")
+            || lower.contains("quoi de neuf")
+            || lower.contains("24 dernières heures")
+            || lower.contains("24 dernieres heures")
+            || lower.contains("rapport quotidien")
+            || lower.contains("reporting quotidien")
+        {
+            let agent = "agent-daily-reporter".to_string();
+            let summary =
+                "produire le reporting factuel quotidien multi-dépôts des 24 dernières heures"
+                    .to_string();
+            return (agent, summary);
+        }
+        if lower.contains("agent-dev-frontend")
+            || lower.contains("dev-frontend")
+            || ((lower.contains("frontend") || lower.contains("gui") || lower.contains("interface"))
+                && (lower.contains("dev")
+                    || lower.contains("impl")
+                    || lower.contains("crée")
+                    || lower.contains("cree")
+                    || lower.contains("fix")
+                    || lower.contains("composant")))
+        {
+            let agent = "agent-dev-frontend".to_string();
+            let summary =
+                "développer ou corriger une fonctionnalité GUI / Frontend avec tests et accessibilité"
+                    .to_string();
+            return (agent, summary);
+        }
+        if lower.contains("agent-dev-backend")
+            || lower.contains("dev-backend")
+            || ((lower.contains("backend") || lower.contains("api") || lower.contains("postgres"))
+                && (lower.contains("dev")
+                    || lower.contains("impl")
+                    || lower.contains("crée")
+                    || lower.contains("cree")
+                    || lower.contains("fix")))
+        {
+            let agent = "agent-dev-backend".to_string();
+            let summary =
+                "développer ou corriger une fonctionnalité Backend / API / Data avec TDD et sécurité"
+                    .to_string();
+            return (agent, summary);
+        }
         if lower.contains("agent-product-owner")
             || lower.contains("product-owner")
             || lower.contains("product owner")
@@ -906,6 +951,21 @@ mod tests {
             "fais un triage du backlog et identifie les priorités des issues avec leurs dépendances",
         );
         assert_eq!(agent, "agent-product-owner");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "quoi de neuf sur les 24 dernières heures sur mes dépôts ?",
+        );
+        assert_eq!(agent, "agent-daily-reporter");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "agent-dev-frontend: implémente le composant UI de filtre sur Iris",
+        );
+        assert_eq!(agent, "agent-dev-frontend");
+
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "agent-dev-backend: implémente l'endpoint API sur Pylos",
+        );
+        assert_eq!(agent, "agent-dev-backend");
 
         let (agent, _) = GatekeeperStore::analyze_intent("lance un dev avec antigravity sur Pylos");
         assert_eq!(agent, "antigravity-dev");
