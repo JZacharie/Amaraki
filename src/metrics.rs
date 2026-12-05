@@ -292,6 +292,16 @@ pub struct ExecutionRecord {
     pub issue: Option<IssueContext>,
     #[serde(default)]
     pub pod_name: Option<String>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub unit_id: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
 }
 
 fn build_prompt_preview(prompt: &str) -> String {
@@ -442,6 +452,8 @@ pub struct MetricsStore {
     recent_executions: Arc<RwLock<VecDeque<ExecutionRecord>>>,
     mnemosyne_url: String,
     http_client: reqwest::Client,
+    mnemosyne: crate::mnemosyne::MnemosyneClient,
+    api_key: Option<String>,
     pending_decisions: Arc<RwLock<VecDeque<serde_json::Value>>>,
     callback_urls: Arc<RwLock<HashMap<String, String>>>,
 }
@@ -464,10 +476,24 @@ impl MetricsStore {
     }
 
     pub fn with_mnemosyne_url(mnemosyne_url: impl Into<String>) -> Self {
+        let api_key = std::env::var("AMARAKI_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        Self::with_mnemosyne_url_and_key(mnemosyne_url, api_key)
+    }
+
+    pub fn with_mnemosyne_url_and_key(
+        mnemosyne_url: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        let url = mnemosyne_url.into().trim_end_matches('/').to_string();
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let mnemosyne =
+            crate::mnemosyne::MnemosyneClient::with_url_and_timeout(&url, Duration::from_secs(2));
 
         Self {
             start_time: Utc::now(),
@@ -480,11 +506,24 @@ impl MetricsStore {
             model_stats: Arc::new(RwLock::new(HashMap::new())),
             tool_stats: Arc::new(RwLock::new(HashMap::new())),
             recent_executions: Arc::new(RwLock::new(VecDeque::with_capacity(50))),
-            mnemosyne_url: mnemosyne_url.into().trim_end_matches('/').to_string(),
+            mnemosyne_url: url,
             http_client,
+            mnemosyne,
+            api_key: api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
             pending_decisions: Arc::new(RwLock::new(VecDeque::new())),
             callback_urls: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    fn resolve_api_key(&self) -> Option<String> {
+        self.api_key.clone().or_else(|| {
+            std::env::var("AMARAKI_API_KEY")
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+        })
     }
 
     pub async fn register_job_callback(&self, job_id: &str, callback_url: String) {
@@ -549,6 +588,7 @@ impl MetricsStore {
             .unwrap_or_else(|_| self.http_client.clone());
         let mnemosyne_client = self.http_client.clone();
         let mnemosyne_decision_url = format!("{}/api/v1/decisions", self.mnemosyne_url);
+        let api_key = self.resolve_api_key();
         let job_id_owned = job_id.to_string();
         let agent_owned = agent.to_string();
 
@@ -576,15 +616,54 @@ impl MetricsStore {
                 "job_id": job_id_owned,
                 "agent_name": agent_owned,
             });
-            let _ = mnemosyne_client
+            let mut req = mnemosyne_client
                 .post(&mnemosyne_decision_url)
-                .json(&decision_payload)
-                .send()
-                .await;
+                .json(&decision_payload);
+            if let Some(ref key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let _ = req.send().await;
         });
     }
 
     fn persist_decision_async(&self, event_type: &str, record: &ExecutionRecord) {
+        let traceparent = record
+            .traceparent
+            .clone()
+            .unwrap_or_else(crate::mnemosyne::current_or_new_traceparent);
+        let prompt_hash = record
+            .prompt_hash
+            .clone()
+            .unwrap_or_else(|| crate::mnemosyne::compute_prompt_hash(&record.prompt));
+        let phase = record.phase.clone().unwrap_or_else(|| match event_type {
+            "agent_spawn" => "initialization".to_string(),
+            "agent_completion" | "k8s_upsert" | "agent_report" => "operations".to_string(),
+            _ => "construction".to_string(),
+        });
+
+        let audit_event = crate::mnemosyne::AuditEvent {
+            workflow_id: record.workflow_id.clone(),
+            unit_id: record.unit_id.clone(),
+            phase: phase.clone(),
+            event_type: event_type.to_string(),
+            job_id: Some(record.id.clone()),
+            agent_name: record.agent_name.clone(),
+            traceparent: traceparent.clone(),
+            prompt_hash: Some(prompt_hash.clone()),
+            decision: Some(format!("{:?}", record.status).to_lowercase()),
+            approved_by: None,
+            metadata: serde_json::json!({
+                "model": record.model,
+                "channel": record.channel,
+                "duration_secs": record.duration_secs,
+                "is_real_success": record.is_real_success,
+                "traceparent": traceparent,
+                "prompt_hash": prompt_hash,
+                "phase": phase,
+            }),
+        };
+        self.mnemosyne.emit_audit_event(audit_event);
+
         let payload = serde_json::json!({
             "decision_type": "routing_change",
             "description": format!(
@@ -602,6 +681,7 @@ impl MetricsStore {
 
         let client = self.http_client.clone();
         let target_url = format!("{}/api/v1/decisions", self.mnemosyne_url);
+        let api_key = self.resolve_api_key();
         let pending = self.pending_decisions.clone();
 
         tokio::spawn(async move {
@@ -612,7 +692,11 @@ impl MetricsStore {
             };
 
             for (idx, item) in buffered.iter().enumerate() {
-                match client.post(&target_url).json(item).send().await {
+                let mut replay_req = client.post(&target_url).json(item);
+                if let Some(ref key) = api_key {
+                    replay_req = replay_req.bearer_auth(key);
+                }
+                match replay_req.send().await {
                     Ok(resp) if resp.status().is_success() => {}
                     Ok(resp) => {
                         warn!(
@@ -655,7 +739,11 @@ impl MetricsStore {
                 }
             }
 
-            match client.post(&target_url).json(&payload).send().await {
+            let mut req = client.post(&target_url).json(&payload);
+            if let Some(ref key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            match req.send().await {
                 Ok(resp) if resp.status().is_success() => {}
                 Ok(resp) => {
                     warn!(
@@ -846,6 +934,8 @@ impl MetricsStore {
         }
 
         // Add to recent executions
+        let traceparent = crate::mnemosyne::current_or_new_traceparent();
+        let prompt_hash = crate::mnemosyne::compute_prompt_hash(prompt);
         let exec_record = ExecutionRecord {
             id: job_id.to_string(),
             agent_name: agent_name.to_string(),
@@ -862,6 +952,11 @@ impl MetricsStore {
             report_output: None,
             issue: extract_issue_context(None, prompt),
             pod_name: None,
+            traceparent: Some(traceparent),
+            workflow_id: None,
+            unit_id: None,
+            phase: Some("initialization".to_string()),
+            prompt_hash: Some(prompt_hash),
         };
         {
             let mut recents = self.recent_executions.write().await;
@@ -1561,6 +1656,11 @@ mod tests {
                 report_output: Some("Erreur test".to_string()),
                 issue: None,
                 pod_name: None,
+                traceparent: None,
+                workflow_id: None,
+                unit_id: None,
+                phase: None,
+                prompt_hash: None,
             })
             .await;
 
@@ -1599,6 +1699,11 @@ mod tests {
                 report_output: None,
                 issue: None,
                 pod_name: None,
+                traceparent: None,
+                workflow_id: None,
+                unit_id: None,
+                phase: None,
+                prompt_hash: None,
             })
             .await;
 
@@ -1791,5 +1896,86 @@ mod tests {
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].id, "job-run-1");
         assert_eq!(running[0].issue.as_ref().and_then(|i| i.number), Some(30));
+    }
+
+    #[tokio::test]
+    async fn test_metrics_store_sends_bearer_auth_to_decisions_and_audit() {
+        use axum::{http::HeaderMap, routing::post, Router};
+        use tokio::net::TcpListener;
+
+        let auth_headers = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let dec_headers = auth_headers.clone();
+        let audit_headers = auth_headers.clone();
+
+        let mock_mnemosyne = Router::new()
+            .route(
+                "/api/v1/decisions",
+                post(move |headers: HeaderMap| {
+                    let h = dec_headers.clone();
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        h.lock().await.push(("decisions".to_string(), auth));
+                        axum::http::StatusCode::CREATED
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/workflows",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 77 })),
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/audit",
+                post(move |headers: HeaderMap| {
+                    let h = audit_headers.clone();
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        h.lock().await.push(("audit".to_string(), auth));
+                        axum::http::StatusCode::CREATED
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_mnemosyne).await.unwrap();
+        });
+
+        let store = MetricsStore::with_mnemosyne_url_and_key(
+            format!("http://{}", addr),
+            Some("secret-amaraki-key".to_string()),
+        );
+        store
+            .record_agent_spawn("job-auth-1", "batou", "gemini", "#ai", "Auth test")
+            .await;
+
+        for _ in 0..40 {
+            if auth_headers.lock().await.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let captured = auth_headers.lock().await;
+        assert!(
+            captured
+                .iter()
+                .any(|(ep, auth)| ep == "decisions" && auth == "Bearer secret-amaraki-key"),
+            "Expected Bearer auth on /api/v1/decisions, got {:?}",
+            *captured
+        );
     }
 }
