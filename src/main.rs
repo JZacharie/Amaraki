@@ -337,6 +337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let public_routes = Router::new()
         .route("/health", get(|| async { "OK - Amaraki active" }))
         .route("/logo.png", get(web::logo_handler))
+        .route("/agents/avatars/:name", get(web::agent_avatar_handler))
         .route("/favicon.ico", get(web::logo_handler))
         .route("/login", get(web::login_html_handler))
         .route("/api/auth/login", post(web::login_handler))

@@ -12,6 +12,43 @@ use std::sync::Arc;
 
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
+const AVATAR_AGENT_CODE_REVIEWER: &[u8] =
+    include_bytes!("../assets/avatars/agent-code-reviewer.jpg");
+const AVATAR_AGENT_DAILY_DIGEST: &[u8] = include_bytes!("../assets/avatars/agent-daily-digest.jpg");
+const AVATAR_AGENT_DEV_BACKEND: &[u8] = include_bytes!("../assets/avatars/agent-dev-backend.jpg");
+const AVATAR_AGENT_DEV_FRONTEND: &[u8] = include_bytes!("../assets/avatars/agent-dev-frontend.jpg");
+const AVATAR_AGENT_ISSUE_DELIVERY: &[u8] =
+    include_bytes!("../assets/avatars/agent-issue-delivery.jpg");
+const AVATAR_AGENT_K8S_DIAGNOSTICIAN: &[u8] =
+    include_bytes!("../assets/avatars/agent-k8s-diagnostician.jpg");
+const AVATAR_AGENT_KUSANAGI_TECH_SCOUT: &[u8] =
+    include_bytes!("../assets/avatars/agent-kusanagi-tech-scout.jpg");
+const AVATAR_AGENT_PRODUCT_OWNER: &[u8] =
+    include_bytes!("../assets/avatars/agent-product-owner.jpg");
+const AVATAR_ANTIGRAVITY_DEV: &[u8] = include_bytes!("../assets/avatars/antigravity-dev.jpg");
+const AVATAR_ANTIGRAVITY_PR_UPDATER: &[u8] =
+    include_bytes!("../assets/avatars/antigravity-pr-updater.jpg");
+const AVATAR_OPENCODE_CLUSTER_REMEDIATOR: &[u8] =
+    include_bytes!("../assets/avatars/opencode-cluster-remediator.jpg");
+const AVATAR_OPENCODE_MNEMOSYNE: &[u8] = include_bytes!("../assets/avatars/opencode-mnemosyne.jpg");
+const AVATAR_OPENCODE_OPENOBSERVE: &[u8] =
+    include_bytes!("../assets/avatars/opencode-openobserve.jpg");
+
+const AVATAR_AGENT_DELIVERY_ORCHESTRATOR: &[u8] =
+    include_bytes!("../assets/avatars/agent-delivery-orchestrator.svg");
+const AVATAR_AGENT_PROD_READINESS: &[u8] =
+    include_bytes!("../assets/avatars/agent-prod-readiness.svg");
+const AVATAR_AGENT_DAILY_REPORTER: &[u8] =
+    include_bytes!("../assets/avatars/agent-daily-reporter.svg");
+const AVATAR_ANTIGRAVITY_MAIL: &[u8] = include_bytes!("../assets/avatars/antigravity-mail.svg");
+const AVATAR_OPENCODE_LECLERC: &[u8] = include_bytes!("../assets/avatars/opencode-leclerc.svg");
+const AVATAR_OPENCODE_ALEXA: &[u8] = include_bytes!("../assets/avatars/opencode-alexa.svg");
+const AVATAR_OPENCODE_DEEZER: &[u8] = include_bytes!("../assets/avatars/opencode-deezer.svg");
+const AVATAR_ANTIGRAVITY_CLI: &[u8] = include_bytes!("../assets/avatars/antigravity-cli.svg");
+const AVATAR_WORKER_GOOGLE: &[u8] = include_bytes!("../assets/avatars/worker-google.svg");
+const AVATAR_AGENT_TEST_ANTIGRAVITY: &[u8] =
+    include_bytes!("../assets/avatars/agent-test-antigravity.svg");
+
 #[derive(Clone)]
 pub struct WebState {
     pub metrics: Arc<MetricsStore>,
@@ -55,6 +92,52 @@ pub async fn logo_handler() -> impl IntoResponse {
         ],
         LOGO_PNG,
     )
+}
+
+// Handler for per-agent Section 9 profile avatars
+pub async fn agent_avatar_handler(Path(name): Path<String>) -> Response {
+    let key = name
+        .trim_end_matches(".png")
+        .trim_end_matches(".jpg")
+        .trim_end_matches(".jpeg")
+        .trim_end_matches(".svg");
+
+    let (content_type, bytes): (&'static str, &'static [u8]) = match key {
+        "agent-code-reviewer" => ("image/jpeg", AVATAR_AGENT_CODE_REVIEWER),
+        "agent-daily-digest" => ("image/jpeg", AVATAR_AGENT_DAILY_DIGEST),
+        "agent-dev-backend" => ("image/jpeg", AVATAR_AGENT_DEV_BACKEND),
+        "agent-dev-frontend" => ("image/jpeg", AVATAR_AGENT_DEV_FRONTEND),
+        "agent-issue-delivery" => ("image/jpeg", AVATAR_AGENT_ISSUE_DELIVERY),
+        "agent-k8s-diagnostician" => ("image/jpeg", AVATAR_AGENT_K8S_DIAGNOSTICIAN),
+        "agent-kusanagi-tech-scout" => ("image/jpeg", AVATAR_AGENT_KUSANAGI_TECH_SCOUT),
+        "agent-product-owner" => ("image/jpeg", AVATAR_AGENT_PRODUCT_OWNER),
+        "antigravity-dev" => ("image/jpeg", AVATAR_ANTIGRAVITY_DEV),
+        "antigravity-pr-updater" => ("image/jpeg", AVATAR_ANTIGRAVITY_PR_UPDATER),
+        "opencode-cluster-remediator" => ("image/jpeg", AVATAR_OPENCODE_CLUSTER_REMEDIATOR),
+        "opencode-mnemosyne" => ("image/jpeg", AVATAR_OPENCODE_MNEMOSYNE),
+        "opencode-openobserve" => ("image/jpeg", AVATAR_OPENCODE_OPENOBSERVE),
+        "agent-delivery-orchestrator" => ("image/svg+xml", AVATAR_AGENT_DELIVERY_ORCHESTRATOR),
+        "agent-prod-readiness" => ("image/svg+xml", AVATAR_AGENT_PROD_READINESS),
+        "agent-daily-reporter" => ("image/svg+xml", AVATAR_AGENT_DAILY_REPORTER),
+        "antigravity-mail" => ("image/svg+xml", AVATAR_ANTIGRAVITY_MAIL),
+        "opencode-leclerc" => ("image/svg+xml", AVATAR_OPENCODE_LECLERC),
+        "opencode-alexa" => ("image/svg+xml", AVATAR_OPENCODE_ALEXA),
+        "opencode-deezer" => ("image/svg+xml", AVATAR_OPENCODE_DEEZER),
+        "antigravity-cli" => ("image/svg+xml", AVATAR_ANTIGRAVITY_CLI),
+        "worker-google" => ("image/svg+xml", AVATAR_WORKER_GOOGLE),
+        "agent-test-antigravity" => ("image/svg+xml", AVATAR_AGENT_TEST_ANTIGRAVITY),
+        _ => ("image/png", LOGO_PNG),
+    };
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 // Handler for the main Dashboard HTML page
@@ -2154,15 +2237,24 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
             Sélectionnez un agent à gauche pour inspecter et éditer ses dépôts Git, Skills, Mémoires et configuration complète.
           </div>
           <div id="capDetailContent" style="display:none;">
-            <div class="panel-header" style="margin-bottom:1rem;">
-              <div>
-                <h2 id="capAgentName" style="font-size:1.2rem; color:#fff;">agent-name</h2>
-                <div id="capAgentDesc" style="font-size:0.8rem; color:var(--text-muted); margin-top:0.2rem;"></div>
+            <div class="panel-header" style="margin-bottom:1rem; gap:1rem; align-items:center;">
+              <div style="display:flex; gap:1rem; align-items:center;">
+                <img id="capAgentAvatar" src="/logo.png" alt="Avatar agent" style="width:72px; height:72px; border-radius:50%; border:2px solid var(--accent-cyan); box-shadow:0 0 18px rgba(0,242,254,0.35); object-fit:cover; flex-shrink:0; background:#090d16;">
+                <div>
+                  <h2 id="capAgentName" style="font-size:1.25rem; color:#fff;">agent-name</h2>
+                  <div id="capAgentDesc" style="font-size:0.82rem; color:var(--text-muted); margin-top:0.2rem;"></div>
+                </div>
               </div>
               <div style="display:flex; gap:0.5rem; align-items:center;">
                 <span id="capEngineBadge" class="badge-pill mono" style="background:rgba(139,92,246,0.18); color:#c4b5fd; border:1px solid rgba(139,92,246,0.35);">engine</span>
                 <span id="capModelBadge" class="badge-pill mono" style="background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);">model</span>
               </div>
+            </div>
+
+            <!-- Mission Summary -->
+            <div style="margin-bottom:1.25rem; background:linear-gradient(135deg, rgba(0,242,254,0.06), rgba(139,92,246,0.06)); border:1px solid rgba(0,242,254,0.22); border-radius:8px; padding:0.95rem 1.05rem;">
+              <div class="cap-section-title" style="color:var(--accent-cyan); margin-bottom:0.45rem;">📋 Résumé de mission de l'agent</div>
+              <div id="capMissionSummary" style="font-size:0.86rem; line-height:1.55; color:#e2e8f0;"></div>
             </div>
 
             <!-- Full Config Summary -->
@@ -2246,7 +2338,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <div class="modal-content">
       <div class="modal-header">
         <div class="modal-title-group">
-          <span style="font-size:1.3rem;">🤖</span>
+          <img id="modalAgentAvatar" src="/logo.png" alt="Avatar agent" style="width:48px; height:48px; border-radius:50%; border:2px solid var(--accent-cyan); box-shadow:0 0 14px rgba(0,242,254,0.35); object-fit:cover; flex-shrink:0; background:#090d16;">
           <div>
             <h2 id="modalAgentName" class="modal-title">agent-name</h2>
             <div style="font-size:0.75rem; color:var(--text-muted);" id="modalAgentDesc">Description de l'agent</div>
@@ -2265,6 +2357,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       <div class="modal-body">
         <!-- Tab 1: System Prompt / Instructions -->
         <div id="tab-prompt" class="modal-section active">
+          <div id="modalMissionSummary" style="margin-bottom:0.85rem; background:linear-gradient(135deg, rgba(0,242,254,0.06), rgba(139,92,246,0.06)); border:1px solid rgba(0,242,254,0.22); border-radius:8px; padding:0.75rem 0.9rem; font-size:0.84rem; line-height:1.5; color:#e2e8f0;"></div>
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.6rem;">
             <span style="font-size:0.8rem; color:var(--text-muted); font-weight:600;">Directives & Règles de comportement de l'agent :</span>
             <button id="btnCopyPrompt" class="btn-copy" style="padding:0.25rem 0.6rem; font-size:0.75rem;">📋 Copier les Instructions</button>
@@ -2414,6 +2507,48 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       renderTools(data.tools || []);
     }
 
+    function getAgentAvatarUrl(name) {
+      return '/agents/avatars/' + encodeURIComponent(name || 'default');
+    }
+
+    function buildAgentMissionSummary(agent) {
+      const parts = [];
+      if (agent.description && agent.description.trim()) {
+        parts.push(agent.description.trim().replace(/\.$/, '') + '.');
+      } else if (agent.system_prompt && agent.system_prompt.trim()) {
+        const firstLine = agent.system_prompt.trim().split('\n').find(l => l.trim() && !l.trim().startsWith('#')) || '';
+        if (firstLine) parts.push(firstLine.trim().slice(0, 220) + '.');
+      } else {
+        parts.push('Agent autonome Section 9 opérant sur le cluster jo3.');
+      }
+
+      const engine = agent.engine || 'opencode';
+      const model = agent.model || 'par défaut';
+      parts.push('Exécution via ' + engine + ' (' + model + ').');
+
+      const tools = agent.tools_exposed || (agent.mcp_servers || []).map(s => s.name);
+      if (tools && tools.length > 0) {
+        parts.push('Outils & MCP : ' + tools.join(', ') + '.');
+      }
+
+      const skills = agent.raw_skills || agent.skills || [];
+      if (skills.length > 0) {
+        parts.push('Skills actifs : ' + skills.join(', ') + '.');
+      }
+
+      const repos = agent.git_repos || [];
+      if (repos.length > 0) {
+        const rw = repos.filter(r => r.writable).map(r => r.name);
+        const ro = repos.filter(r => !r.writable).map(r => r.name);
+        const repoBits = [];
+        if (rw.length > 0) repoBits.push('écriture sur ' + rw.join(', '));
+        if (ro.length > 0) repoBits.push('lecture sur ' + ro.join(', '));
+        parts.push('Accès Git : ' + repoBits.join(' · ') + '.');
+      }
+
+      return parts.join(' ');
+    }
+
     function renderAgentsTable(agents) {
       const tbody = document.getElementById('agentsTableBody');
       tbody.replaceChildren();
@@ -2445,7 +2580,13 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         const nameWrapper = document.createElement('div');
         nameWrapper.style.display = 'flex';
         nameWrapper.style.alignItems = 'center';
-        nameWrapper.style.gap = '0.5rem';
+        nameWrapper.style.gap = '0.55rem';
+
+        const avatarImg = document.createElement('img');
+        avatarImg.src = getAgentAvatarUrl(agent.name);
+        avatarImg.alt = agent.name;
+        avatarImg.style.cssText = 'width:28px; height:28px; border-radius:50%; border:1.5px solid rgba(0,242,254,0.55); object-fit:cover; flex-shrink:0; background:#090d16;';
+        nameWrapper.appendChild(avatarImg);
 
         const nameSpan = document.createElement('span');
         nameSpan.textContent = agent.name;
@@ -2714,8 +2855,11 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
     function openAgentModal(agent) {
       currentSelectedAgent = agent;
+      document.getElementById('modalAgentAvatar').src = getAgentAvatarUrl(agent.name);
+      document.getElementById('modalAgentAvatar').alt = agent.name;
       document.getElementById('modalAgentName').textContent = agent.name;
       document.getElementById('modalAgentDesc').textContent = agent.description || 'Agent spécialisé Section 9';
+      document.getElementById('modalMissionSummary').textContent = '📋 Résumé : ' + buildAgentMissionSummary(agent);
       document.getElementById('modalModelBadge').textContent = agent.model;
 
       // Instructions / System prompt
@@ -2961,14 +3105,23 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       filtered.forEach(agent => {
         const div = document.createElement('div');
         div.className = 'cap-agent-item' + (capSelectedAgent && capSelectedAgent.name === agent.name ? ' active' : '');
+        div.style.cssText = 'display:flex; align-items:center; gap:0.65rem;';
+        const av = document.createElement('img');
+        av.src = getAgentAvatarUrl(agent.name);
+        av.alt = agent.name;
+        av.style.cssText = 'width:34px; height:34px; border-radius:50%; border:1.5px solid rgba(0,242,254,0.55); object-fit:cover; flex-shrink:0; background:#090d16;';
+        const info = document.createElement('div');
+        info.style.cssText = 'min-width:0; flex:1;';
         const title = document.createElement('div');
-        title.style.cssText = 'font-weight:700; font-size:0.86rem; color:#fff;';
+        title.style.cssText = 'font-weight:700; font-size:0.86rem; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;';
         title.textContent = agent.name;
         const meta = document.createElement('div');
-        meta.style.cssText = 'font-size:0.72rem; color:var(--text-muted); margin-top:0.2rem;';
+        meta.style.cssText = 'font-size:0.72rem; color:var(--text-muted); margin-top:0.15rem;';
         meta.textContent = (agent.engine || 'opencode') + ' · ' + (agent.git_repos || []).length + ' gits · ' + (agent.raw_skills || []).length + ' skills';
-        div.appendChild(title);
-        div.appendChild(meta);
+        info.appendChild(title);
+        info.appendChild(meta);
+        div.appendChild(av);
+        div.appendChild(info);
         div.addEventListener('click', () => selectCapAgent(agent));
         listEl.appendChild(div);
       });
@@ -2985,8 +3138,11 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('capDiffPreview').style.display = 'none';
       document.getElementById('capGitOpsStatus').textContent = '';
 
+      document.getElementById('capAgentAvatar').src = getAgentAvatarUrl(agent.name);
+      document.getElementById('capAgentAvatar').alt = agent.name;
       document.getElementById('capAgentName').textContent = agent.name;
       document.getElementById('capAgentDesc').textContent = agent.description || '';
+      document.getElementById('capMissionSummary').textContent = buildAgentMissionSummary(agent);
       document.getElementById('capEngineBadge').textContent = agent.engine || 'opencode';
       document.getElementById('capModelBadge').textContent = agent.model || '';
       document.getElementById('capCfgEngine').textContent = agent.engine || 'opencode';
@@ -3652,5 +3808,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing_logs_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_agent_avatar_handler_serves_jpg_svg_and_fallback() {
+        let jpg_resp = agent_avatar_handler(Path("agent-issue-delivery".to_string())).await;
+        assert_eq!(jpg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            jpg_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+
+        let svg_resp =
+            agent_avatar_handler(Path("agent-delivery-orchestrator.png".to_string())).await;
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            svg_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+
+        let fallback_resp = agent_avatar_handler(Path("unknown-agent".to_string())).await;
+        assert_eq!(fallback_resp.status(), StatusCode::OK);
+        assert_eq!(
+            fallback_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
     }
 }
