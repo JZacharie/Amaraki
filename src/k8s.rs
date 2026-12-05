@@ -523,9 +523,7 @@ pub async fn spawn_agent_job_with_context(
         env_list.push(json!({ "name": "AGY_ACCOUNT", "value": primary_user.clone() }));
     }
 
-    if let Ok(token) = std::env::var("SLACK_BOT_TOKEN") {
-        env_list.push(json!({ "name": "SLACK_BOT_TOKEN", "value": token }));
-    }
+    env_list.push(build_slack_bot_token_env());
 
     if let Some(cfg) = &maybe_config {
         for (k, v) in &cfg.env {
@@ -619,6 +617,13 @@ pub async fn spawn_agent_job_with_context(
         }
 
         if let Some(servers) = &cfg.mcp_servers {
+            if mcp_servers_need_openobserve_auth(servers)
+                && !env_list.iter().any(|e| {
+                    e.get("name").and_then(|n| n.as_str()) == Some("OPENOBSERVE_AUTH_HEADER")
+                })
+            {
+                env_list.push(build_openobserve_auth_header_env());
+            }
             opencode_config["mcp"] = build_opencode_mcp_config(servers);
             let agy_mcp = build_agy_mcp_config(servers);
             if let Ok(agy_mcp_str) = serde_json::to_string(&agy_mcp) {
@@ -829,10 +834,56 @@ done
 echo "================================================================================"
 
 mkdir -p ~/.config/opencode
-if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then
-  printf "%s" "$OPENCODE_CONFIG_CONTENT" > ~/.config/opencode/opencode.jsonc
-  printf "%s" "$OPENCODE_CONFIG_CONTENT" > ~/.config/opencode/opencode.json
-fi
+python3 -c '
+import json, os, re
+
+env = dict(os.environ)
+if not env.get("OPENOBSERVE_AUTH_HEADER") and env.get("OPENOBSERVE_AUTH"):
+    env["OPENOBSERVE_AUTH_HEADER"] = env["OPENOBSERVE_AUTH"]
+
+def interpolate(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            nv = interpolate(v)
+            if k.lower() == "authorization" and nv == "":
+                continue
+            out[k] = nv
+        return out
+    if isinstance(obj, list):
+        return [interpolate(x) for x in obj]
+    if isinstance(obj, str):
+        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: env.get(m.group(1), ""), obj)
+    return obj
+
+def write_interpolated(raw, paths):
+    if not raw:
+        return
+    try:
+        rendered = json.dumps(interpolate(json.loads(raw)))
+    except Exception:
+        rendered = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: env.get(m.group(1), ""), raw)
+    for p in paths:
+        full = os.path.expanduser(p)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(rendered)
+        os.chmod(full, 0o600)
+
+write_interpolated(os.environ.get("OPENCODE_CONFIG_CONTENT", ""), [
+    "~/.config/opencode/opencode.jsonc",
+    "~/.config/opencode/opencode.json",
+])
+
+engine = os.environ.get("AGENT_ENGINE", "")
+agent_name = os.environ.get("AGENT_NAME", "").lower()
+if engine in ("antigravity", "agy", "google") or "antigravity" in agent_name or "google" in agent_name:
+    write_interpolated(os.environ.get("AGY_MCP_CONFIG_CONTENT", ""), [
+        "~/.gemini/config/mcp_config.json",
+        "~/.gemini/antigravity/mcp_config.json",
+        "~/.gemini/antigravity-cli/mcp_config.json",
+    ])
+'
 
 # Preparation et configuration d'Antigravity CLI (agy)
 if [ "$AGENT_ENGINE" = "antigravity" ] || [ "$AGENT_ENGINE" = "agy" ] || [ "$AGENT_ENGINE" = "google" ] || echo "${AGENT_NAME:-}" | grep -qiE "antigravity|google"; then
@@ -840,11 +891,6 @@ if [ "$AGENT_ENGINE" = "antigravity" ] || [ "$AGENT_ENGINE" = "agy" ] || [ "$AGE
   if [ -n "$ANTIGRAVITY_CONFIG_CONTENT" ]; then
     printf "%s" "$ANTIGRAVITY_CONFIG_CONTENT" > ~/.gemini/antigravity-cli/settings.json
     printf "%s" "$ANTIGRAVITY_CONFIG_CONTENT" > ~/.config/antigravity/settings.json
-  fi
-  if [ -n "$AGY_MCP_CONFIG_CONTENT" ]; then
-    printf "%s" "$AGY_MCP_CONFIG_CONTENT" > ~/.gemini/config/mcp_config.json
-    printf "%s" "$AGY_MCP_CONFIG_CONTENT" > ~/.gemini/antigravity/mcp_config.json
-    printf "%s" "$AGY_MCP_CONFIG_CONTENT" > ~/.gemini/antigravity-cli/mcp_config.json
   fi
 
   python3 -c "
@@ -1620,6 +1666,86 @@ pub async fn sync_jobs(
     Ok(())
 }
 
+/// Construit la référence `secretKeyRef` pour `SLACK_BOT_TOKEN` sans jamais exposer
+/// la valeur littérale du token dans le manifeste du Pod.
+pub fn build_slack_bot_token_env() -> serde_json::Value {
+    let secret_name = std::env::var("SLACK_CREDENTIALS_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "amaraki-slack-credentials".to_string());
+    let key_name = std::env::var("SLACK_BOT_TOKEN_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "SLACK_BOT_TOKEN".to_string());
+
+    json!({
+        "name": "SLACK_BOT_TOKEN",
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": secret_name,
+                "key": key_name,
+                "optional": true
+            }
+        }
+    })
+}
+
+/// Construit la référence `secretKeyRef` pour `OPENOBSERVE_AUTH_HEADER` afin d'injecter
+/// le header d'authentification OpenObserve sans l'exposer en clair dans la spec Pod.
+pub fn build_openobserve_auth_header_env() -> serde_json::Value {
+    let secret_name = std::env::var("OPENOBSERVE_CREDENTIALS_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "amaraki-openobserve-credentials".to_string());
+    let key_name = std::env::var("OPENOBSERVE_AUTH_HEADER_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "OPENOBSERVE_AUTH_HEADER".to_string());
+
+    json!({
+        "name": "OPENOBSERVE_AUTH_HEADER",
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": secret_name,
+                "key": key_name,
+                "optional": true
+            }
+        }
+    })
+}
+
+fn is_openobserve_mcp_server(server: &McpServerConfig) -> bool {
+    server.name.to_ascii_lowercase().contains("openobserve")
+        || server
+            .url
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("openobserve")
+}
+
+fn mcp_servers_need_openobserve_auth(servers: &[McpServerConfig]) -> bool {
+    servers.iter().any(is_openobserve_mcp_server)
+}
+
+fn sanitize_mcp_headers(
+    server: &McpServerConfig,
+    headers: &std::collections::HashMap<String, String>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut sanitized = serde_json::Map::new();
+    let is_oo = is_openobserve_mcp_server(server);
+
+    for (k, v) in headers {
+        if is_oo && k.eq_ignore_ascii_case("authorization") {
+            sanitized.insert(k.clone(), json!("${OPENOBSERVE_AUTH_HEADER}"));
+        } else {
+            sanitized.insert(k.clone(), json!(v));
+        }
+    }
+
+    sanitized
+}
+
 /// Construit la section `mcp` du fichier `opencode.json` transmis au Pod de
 /// l'agent (`OPENCODE_CONFIG_CONTENT`).
 ///
@@ -1637,7 +1763,7 @@ pub fn build_opencode_mcp_config(servers: &[McpServerConfig]) -> serde_json::Val
             });
             if let Some(ref headers) = s.headers {
                 if !headers.is_empty() {
-                    obj["headers"] = json!(headers);
+                    obj["headers"] = serde_json::Value::Object(sanitize_mcp_headers(s, headers));
                 }
             }
             obj
@@ -1673,7 +1799,10 @@ pub fn build_agy_mcp_config(servers: &[McpServerConfig]) -> serde_json::Value {
             obj.insert("serverUrl".to_string(), json!(url));
             if let Some(ref headers) = s.headers {
                 if !headers.is_empty() {
-                    obj.insert("headers".to_string(), json!(headers));
+                    obj.insert(
+                        "headers".to_string(),
+                        serde_json::Value::Object(sanitize_mcp_headers(s, headers)),
+                    );
                 }
             }
             serde_json::Value::Object(obj)
@@ -2817,7 +2946,8 @@ Erreur réseau lors de l'appel MCP.\n\
                 "type": "remote",
                 "url": "http://o2-openobserve-router.openobserve.svc.cluster.local:5080/api/default/mcp",
                 "headers": {
-                    "Authorization": "Basic dXNlcjpwYXNz"
+                    "Authorization": "Basic dXNlcjpwYXNz",
+                    "X-Custom-Header": "non-secret-value"
                 }
             }]
         }"#;
@@ -2835,8 +2965,13 @@ Erreur réseau lors de l'appel MCP.\n\
         let oc = build_opencode_mcp_config(&servers);
         assert_eq!(
             oc["openobserve"]["headers"]["Authorization"],
-            "Basic dXNlcjpwYXNz"
+            "${OPENOBSERVE_AUTH_HEADER}"
         );
+        assert_eq!(
+            oc["openobserve"]["headers"]["X-Custom-Header"],
+            "non-secret-value"
+        );
+        assert!(!oc.to_string().contains("Basic dXNlcjpwYXNz"));
 
         let agy = build_agy_mcp_config(&servers);
         assert_eq!(
@@ -2845,8 +2980,42 @@ Erreur réseau lors de l'appel MCP.\n\
         );
         assert_eq!(
             agy["mcpServers"]["openobserve"]["headers"]["Authorization"],
-            "Basic dXNlcjpwYXNz"
+            "${OPENOBSERVE_AUTH_HEADER}"
         );
+        assert_eq!(
+            agy["mcpServers"]["openobserve"]["headers"]["X-Custom-Header"],
+            "non-secret-value"
+        );
+        assert!(!agy.to_string().contains("Basic dXNlcjpwYXNz"));
+    }
+
+    #[test]
+    fn test_secret_env_refs_use_secret_key_ref_without_literal_value() {
+        let slack_env = build_slack_bot_token_env();
+        assert_eq!(slack_env["name"], "SLACK_BOT_TOKEN");
+        assert!(slack_env.get("value").is_none());
+        assert_eq!(
+            slack_env["valueFrom"]["secretKeyRef"]["name"],
+            "amaraki-slack-credentials"
+        );
+        assert_eq!(
+            slack_env["valueFrom"]["secretKeyRef"]["key"],
+            "SLACK_BOT_TOKEN"
+        );
+        assert_eq!(slack_env["valueFrom"]["secretKeyRef"]["optional"], true);
+
+        let oo_env = build_openobserve_auth_header_env();
+        assert_eq!(oo_env["name"], "OPENOBSERVE_AUTH_HEADER");
+        assert!(oo_env.get("value").is_none());
+        assert_eq!(
+            oo_env["valueFrom"]["secretKeyRef"]["name"],
+            "amaraki-openobserve-credentials"
+        );
+        assert_eq!(
+            oo_env["valueFrom"]["secretKeyRef"]["key"],
+            "OPENOBSERVE_AUTH_HEADER"
+        );
+        assert_eq!(oo_env["valueFrom"]["secretKeyRef"]["optional"], true);
     }
 
     #[test]
