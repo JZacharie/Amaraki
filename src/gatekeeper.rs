@@ -207,447 +207,164 @@ impl GatekeeperStore {
         }
     }
 
-    /// Formulate 1-2 sentence synthetic summary of the action and select the external agent
+    /// Maps any legacy narrow agent name to the consolidated "Small Mob, Broad Agents" persona
+    /// while preserving specialized domain agents (`leclerc`, `alexa`, `mail`, `deezer`).
+    pub fn canonical_broad_agent(agent_name: &str) -> &'static str {
+        let lower = agent_name.trim().to_lowercase();
+        match lower.as_str() {
+            "opencode-leclerc" | "leclerc-agent" => "opencode-leclerc",
+            "opencode-alexa" | "alexa-agent" => "opencode-alexa",
+            "antigravity-mail" | "opencode-mail" | "mail-agent" => "antigravity-mail",
+            "opencode-deezer" | "deezer-agent" => "opencode-deezer",
+            "architect-inception"
+            | "agent-product-owner"
+            | "agent-kusanagi-tech-scout"
+            | "opencode-mnemosyne"
+            | "agent-code-reviewer"
+            | "worker-google"
+            | "antigravity-cli"
+            | "agent-test-antigravity" => "architect-inception",
+            "verifier-operations"
+            | "opencode-cluster-remediator"
+            | "agent-k8s-diagnostician"
+            | "agent-prod-readiness"
+            | "opencode-openobserve"
+            | "agent-daily-reporter"
+            | "agent-daily-digest"
+            | "agent-incident-responder" => "verifier-operations",
+            _ => "builder-construction",
+        }
+    }
+
+    /// Minimal fallback intent router (used only when Mnemosyne semantic selection is unavailable).
+    /// Routes toward the consolidated Small Mob, Broad Agents (`architect-inception`,
+    /// `builder-construction`, `verifier-operations`) plus specialized domain agents.
     pub fn analyze_intent(text: &str) -> (String, String) {
         let lower = text.to_lowercase();
         let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
 
-        // 0. Détection d'un nom d'agent explicitement ciblé
-        if lower.contains("opencode-alexa") || lower.contains("alexa-agent") {
-            let agent = "opencode-alexa".to_string();
-            let summary =
-                "consulter et gérer la liste de courses Amazon Alexa via alexa-mcp".to_string();
-            return (agent, summary);
+        // 1. Specialized domain agents (external personal / MCP tools)
+        if lower.contains("opencode-alexa")
+            || lower.contains("alexa-agent")
+            || lower.contains("alexa")
+        {
+            return (
+                "opencode-alexa".to_string(),
+                "consulter et gérer la liste de courses Amazon Alexa via alexa-mcp".to_string(),
+            );
         }
-        if lower.contains("opencode-leclerc") || lower.contains("leclerc-agent") {
-            let agent = "opencode-leclerc".to_string();
-            let summary = "consulter le statut du panier Leclerc Drive, préparer ou valider la liste de courses".to_string();
-            return (agent, summary);
+        if lower.contains("opencode-leclerc")
+            || lower.contains("leclerc-agent")
+            || lower.contains("leclerc")
+            || lower.contains("drive")
+        {
+            return (
+                "opencode-leclerc".to_string(),
+                "consulter le statut du panier Leclerc Drive, préparer ou valider la liste de courses"
+                    .to_string(),
+            );
         }
         if lower.contains("antigravity-mail")
             || lower.contains("opencode-mail")
             || lower.contains("mail-agent")
-        {
-            let agent = "antigravity-mail".to_string();
-            let summary = "consulter la boîte Gmail, filtrer les urgences et produire une synthèse"
-                .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("opencode-deezer") || lower.contains("deezer-agent") {
-            let agent = "opencode-deezer".to_string();
-            let summary = "consulter les playlists Deezer synchronisées par M-Pacer et préparer leur transfert USB".to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-code-reviewer") || lower.contains("code-reviewer") {
-            let agent = "agent-code-reviewer".to_string();
-            let summary =
-                "analyser le code source et proposer des optimisations techniques".to_string();
-            return (agent, summary);
-        }
-        if lower.contains("opencode-cluster-remediator")
-            || lower.contains("cluster-remediator")
-            || lower.contains("remediateur")
-            || lower.contains("remediator")
-            || lower.contains("k8s-remediator")
-        {
-            let agent = "opencode-cluster-remediator".to_string();
-            let summary =
-                "diagnostiquer et appliquer les corrections sur le cluster jo3 via GitOps et Kubernetes"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-issue-delivery")
-            || lower.contains("issue-delivery")
-            || lower.contains("issue prioris")
-            || lower.contains("prochaine issue")
-            || ((lower.contains("issue") || lower.contains("qa"))
-                && (lower.contains("une à une")
-                    || lower.contains("une a une")
-                    || lower.contains("bout en bout")
-                    || lower.contains("bout-en-bout")
-                    || lower.contains("valide en qa")
-                    || lower.contains("mise en prod")))
-        {
-            let agent = "agent-issue-delivery".to_string();
-            let summary =
-                "sélectionner 1 issue priorisée, la développer, la valider en QA (amaraki-qa), nettoyer et ouvrir la PR de mise en prod"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-daily-reporter")
-            || lower.contains("daily-reporter")
-            || lower.contains("quoi de neuf")
-            || lower.contains("24 dernières heures")
-            || lower.contains("24 dernieres heures")
-            || lower.contains("rapport quotidien")
-            || lower.contains("reporting quotidien")
-        {
-            let agent = "agent-daily-reporter".to_string();
-            let summary =
-                "produire le reporting factuel quotidien multi-dépôts des 24 dernières heures"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-dev-frontend")
-            || lower.contains("dev-frontend")
-            || ((lower.contains("frontend")
-                || lower.contains("gui")
-                || lower.contains("interface"))
-                && (lower.contains("dev")
-                    || lower.contains("impl")
-                    || lower.contains("crée")
-                    || lower.contains("cree")
-                    || lower.contains("fix")
-                    || lower.contains("composant")))
-        {
-            let agent = "agent-dev-frontend".to_string();
-            let summary =
-                "développer ou corriger une fonctionnalité GUI / Frontend avec tests et accessibilité"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-dev-backend")
-            || lower.contains("dev-backend")
-            || ((lower.contains("backend") || lower.contains("api") || lower.contains("postgres"))
-                && (lower.contains("dev")
-                    || lower.contains("impl")
-                    || lower.contains("crée")
-                    || lower.contains("cree")
-                    || lower.contains("fix")))
-        {
-            let agent = "agent-dev-backend".to_string();
-            let summary =
-                "développer ou corriger une fonctionnalité Backend / API / Data avec TDD et sécurité"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-product-owner")
-            || lower.contains("product-owner")
-            || lower.contains("product owner")
-            || ((lower.contains("issue") || lower.contains("backlog") || lower.contains("priorit"))
-                && (lower.contains("prioris")
-                    || lower.contains("classifi")
-                    || lower.contains("triage")
-                    || lower.contains("organis")
-                    || lower.contains("statut")
-                    || lower.contains("cross-projet")
-                    || lower.contains("dépendance")
-                    || lower.contains("dependance")))
-        {
-            let agent = "agent-product-owner".to_string();
-            let summary =
-                "analyser, prioriser par dépendances, classifier et rafraîchir le statut des issues cross-projets JZacharie"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-kusanagi-tech-scout")
-            || lower.contains("kusanagi-tech-scout")
-            || lower.contains("tech-scout")
-            || lower.contains("news kusanagi")
-            || lower.contains("news de kusanagi")
-            || lower.contains("kusanagi news")
-            || lower.contains("veille techno")
-            || (lower.contains("kusanagi")
-                && (lower.contains("news") || lower.contains("nouveaut")))
-            || ((lower.contains("nouveaut") || lower.contains("tester dans le cluster"))
-                && (lower.contains("cluster")
-                    || lower.contains("propos")
-                    || lower.contains("impl")))
-        {
-            let agent = "agent-kusanagi-tech-scout".to_string();
-            let summary =
-                "analyser les news Kusanagi, identifier les nouveautés testables sur jo3 et proposer des POC sur #ai"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-prod-readiness")
-            || lower.contains("prod-readiness")
-            || lower.contains("go/no-go")
-            || lower.contains("go no-go")
-            || lower.contains("go-no-go")
-            || lower.contains("passage en prod")
-            || lower.contains("mise en prod")
-            || lower.contains("checklist prod")
-            || lower.contains("cartographie")
-            || lower.contains("synoptique")
-            || lower.contains("plan de reprise")
-            || words.contains(&"drp")
-            || lower.contains("pentest")
-            || lower.contains("test de charge")
-            || lower.contains("load test")
-        {
-            let agent = "agent-prod-readiness".to_string();
-            let summary =
-                "auditer la préparation à la production (cartographie, résilience, observabilité, DRP, dérives, sécurité) et rendre un verdict Go / No-Go"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-k8s-diagnostician") || lower.contains("k8s-diagnostician") {
-            let agent = "agent-k8s-diagnostician".to_string();
-            let summary =
-                "diagnostiquer l'état des pods, la dérive GitOps et les anomalies silencieuses du cluster Kubernetes"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("opencode-openobserve")
-            || lower.contains("openobserve")
-            || lower.contains("open-observe")
-        {
-            let agent = "opencode-openobserve".to_string();
-            let summary =
-                "consulter et analyser les logs, métriques et traces sur OpenObserve".to_string();
-            return (agent, summary);
-        }
-        if lower.contains("opencode-mnemosyne") || lower.contains("mnemosyne-agent") {
-            let agent = "opencode-mnemosyne".to_string();
-            let summary =
-                "interroger la base documentaire Mnemosyne RAG et produire une synthèse sourcée"
-                    .to_string();
-            return (agent, summary);
-        }
-        if lower.contains("agent-incident-responder") || lower.contains("incident-responder") {
-            let agent = "agent-incident-responder".to_string();
-            let summary =
-                "coordonner l'investigation et la réponse à l'incident critique".to_string();
-            return (agent, summary);
-        }
-        let is_pr_update_request = lower.contains("antigravity-pr-updater")
-            || [
-                "mettre à jour les pr",
-                "mets à jour les pr",
-                "mettre a jour les pr",
-                "mets a jour les pr",
-                "mise à jour des pr",
-                "mise a jour des pr",
-                "update pr",
-                "update les pr",
-                "update des pr",
-                "update de mes pr",
-                "mettre à jour mes projets",
-                "mets à jour mes projets",
-                "mettre a jour mes projets",
-                "mets a jour mes projets",
-                "mise à jour de mes projets",
-                "mise a jour de mes projets",
-                "update de mes projets",
-                "update mes projets",
-                "update de mes projet",
-                "update mes projet",
-                "rebase pr",
-                "merge pr",
-            ]
-            .iter()
-            .any(|p| lower.contains(p))
-            || ((lower.contains("pull request")
-                || words.contains(&"pr")
-                || lower.contains("projet")
-                || lower.contains("github"))
-                && [
-                    "update",
-                    "mettre à jour",
-                    "mets à jour",
-                    "mettre a jour",
-                    "mets a jour",
-                    "mise à jour",
-                    "mise a jour",
-                    "synchronise",
-                    "rebase",
-                ]
-                .iter()
-                .any(|v| lower.contains(v)));
-
-        if is_pr_update_request {
-            let agent = "antigravity-pr-updater".to_string();
-            let summary = "cloner jo3, helmscharts et les dépôts GitHub de JZacharie pour mettre à jour les Pull Requests et projets via Antigravity CLI".to_string();
-            return (agent, summary);
-        }
-
-        let is_agy_dev_request = lower.contains("antigravity-dev")
-            || [
-                "lancer un dev",
-                "lance un dev",
-                "lancer des dev",
-                "lance des dev",
-                "dev avec antigravity",
-                "coder avec antigravity",
-                "développe avec antigravity",
-                "developpe avec antigravity",
-                "clone jo3",
-                "clone helms",
-                "cloner jo3",
-                "cloner helms",
-            ]
-            .iter()
-            .any(|p| lower.contains(p));
-
-        if is_agy_dev_request {
-            let agent = "antigravity-dev".to_string();
-            let summary = "exécuter un développement autonome avec Antigravity CLI sur les dépôts GitHub de JZacharie (jo3, helmscharts, projets)".to_string();
-            return (agent, summary);
-        }
-
-        if lower.contains("agent-test-antigravity")
-            || lower.contains("antigravity-test")
-            || lower.contains("test-antigravity")
-            || lower.contains("antigravity-cli")
-            || lower.contains("antigravity")
-            || lower.contains("agy")
-            || lower.contains("worker-google")
-            || lower.contains("worker google")
-            || lower.contains("workers google")
-            || lower.contains("worker de type google")
-            || lower.contains("workers de type google")
-            || lower.contains("agent google")
-            || lower.contains("agents google")
-            || lower.contains("google worker")
-            || lower.contains("google workers")
-            || lower.contains("google agent")
-        {
-            let agent = if lower.contains("agent-test")
-                || lower.contains("antigravity-test")
-                || lower.contains("test-antigravity")
-                || ((lower.contains("test") || lower.contains("teste"))
-                    && (lower.contains("agy") || lower.contains("antigravity")))
-            {
-                "agent-test-antigravity".to_string()
-            } else if lower.contains("worker-google") {
-                "worker-google".to_string()
-            } else {
-                "antigravity-cli".to_string()
-            };
-            let summary = "exécuter la mission via l'agent Antigravity CLI (agy) de la Section 9 (compte: joseph.zacharie.ai3@gmail.com, secours: joseph.zacharie@gmail.com)".to_string();
-            return (agent, summary);
-        }
-
-        // 1. Amazon Alexa & Liste de courses Alexa (avant Leclerc car "courses" est partagé)
-        if lower.contains("alexa") || lower.contains("amazon") {
-            let agent = "opencode-alexa".to_string();
-            let summary =
-                "consulter et gérer la liste de courses Amazon Alexa via alexa-mcp".to_string();
-            return (agent, summary);
-        }
-
-        // 1b. Leclerc Drive & Courses
-        if lower.contains("leclerc")
-            || lower.contains("panier")
-            || lower.contains("course")
-            || lower.contains("courses")
-            || lower.contains("drive")
-        {
-            let agent = "opencode-leclerc".to_string();
-            let summary = "consulter le statut du panier Leclerc Drive, vérifier son contenu, préparer ou valider la liste de courses".to_string();
-            return (agent, summary);
-        }
-
-        // 2. Mail & Urgences Mails
-        if lower.contains("mail")
-            || lower.contains("email")
+            || lower.contains("mail")
             || lower.contains("courriel")
-            || lower.contains("urgence")
-            || lower.contains("urgent")
-            || lower.contains("inbox")
             || lower.contains("gmail")
-            || lower.contains("boite aux lettres")
-            || lower.contains("boîte aux lettres")
-            || lower.contains("messagerie")
+            || lower.contains("inbox")
             || words.contains(&"bal")
         {
-            let agent = "antigravity-mail".to_string();
-            let summary = "consulter la boîte Gmail de Joseph ZACHARIE, filtrer les urgences depuis la veille 18h et produire une synthèse concise".to_string();
-            return (agent, summary);
+            return (
+                "antigravity-mail".to_string(),
+                "consulter la boîte Gmail, filtrer les urgences et produire une synthèse"
+                    .to_string(),
+            );
         }
-
-        // 3. Musique, Deezer & M-Pacer
-        if lower.contains("deezer")
+        if lower.contains("opencode-deezer")
+            || lower.contains("deezer-agent")
+            || lower.contains("deezer")
             || lower.contains("mpacer")
-            || lower.contains("musique")
-            || lower.contains("music")
             || lower.contains("playlist")
-            || lower.contains("mp3")
-            || lower.contains("album")
-            || lower.contains("morceau")
-            || lower.contains("chanson")
-            || lower.contains("artiste")
-            || lower.contains("écouter")
-            || lower.contains("ecouter")
+            || lower.contains("musique")
         {
-            let agent = "opencode-deezer".to_string();
-            let summary = "consulter les playlists Deezer de Joseph via M-Pacer, en détailler le contenu et préparer la copie MP3 par USB".to_string();
-            return (agent, summary);
+            return (
+                "opencode-deezer".to_string(),
+                "consulter les playlists Deezer synchronisées par M-Pacer et préparer leur transfert USB"
+                    .to_string(),
+            );
         }
 
-        // 4. Mnemosyne RAG & Base documentaire / Wiki
-        if lower.contains("mnemosyne")
-            || lower.contains("rag")
-            || lower.contains("recherche documentaire")
-            || lower.contains("base de connaissances")
-            || lower.contains("base documentaire")
+        // 2. Broad AI-DLC Phase Personas
+        if lower.contains("architect-inception")
+            || lower.contains("inception")
+            || lower.contains("cadrage")
+            || lower.contains("architecture")
+            || lower.contains("spec")
+            || lower.contains("prd")
+            || lower.contains("backlog")
+            || lower.contains("triage")
+            || lower.contains("prioris")
+            || lower.contains("review")
+            || lower.contains("revue")
+            || lower.contains("mnemosyne")
             || lower.contains("documentation")
         {
-            let agent = "opencode-mnemosyne".to_string();
-            let summary = "rechercher dans la base documentaire Mnemosyne RAG et synthétiser les informations pertinentes".to_string();
-            return (agent, summary);
+            return (
+                "architect-inception".to_string(),
+                "cadrer l'architecture, spécifier la solution et préparer le plan AI-DLC (Inception)"
+                    .to_string(),
+            );
         }
 
-        // 5. Diagnostic & Remédiation Kubernetes / Pods / Cluster jo3
-        if lower.contains("k8s")
+        if lower.contains("verifier-operations")
+            || lower.contains("operations")
+            || lower.contains("k8s")
             || lower.contains("pod")
             || lower.contains("cluster")
-            || lower.contains("crash")
-            || lower.contains("anomalie")
-            || lower.contains("log")
-            || lower.contains("corrige")
-            || lower.contains("correction")
-            || lower.contains("remedie")
-            || lower.contains("répare")
-            || lower.contains("repare")
-            || lower.contains("jo3")
-        {
-            let agent = "opencode-cluster-remediator".to_string();
-            let summary =
-                "diagnostiquer l'état du cluster jo3, analyser les anomalies et appliquer les corrections nécessaires"
-                    .to_string();
-            return (agent, summary);
-        }
-
-        // 6. Code Review & analyse de code
-        if words.contains(&"code")
-            || lower.contains("revue")
-            || lower.contains("review")
-            || words.contains(&"pr")
-            || words.contains(&"git")
-            || lower.contains("refactor")
-        {
-            let agent = "agent-code-reviewer".to_string();
-            let summary = "analyser le code source et proposer des optimisations techniques et architecturales".to_string();
-            return (agent, summary);
-        }
-
-        // 5. Incidents & alertes critiques
-        if lower.contains("incident")
-            || lower.contains("alerte")
-            || lower.contains("secours")
+            || lower.contains("incident")
             || lower.contains("panne")
+            || lower.contains("openobserve")
+            || lower.contains("prod")
+            || lower.contains("drp")
+            || lower.contains("jo3")
+            || lower.contains("rapport quotidien")
+            || lower.contains("quoi de neuf")
         {
-            let agent = "agent-incident-responder".to_string();
-            let summary =
-                "coordonner l'investigation et la réponse à l'incident critique".to_string();
-            return (agent, summary);
+            return (
+                "verifier-operations".to_string(),
+                "vérifier, diagnostiquer et opérer le cluster, la QA et la mise en production (Operations)"
+                    .to_string(),
+            );
         }
 
-        // 6. Default / Agent général
-        let agent = "agent-code-reviewer".to_string();
+        if lower.contains("builder-construction")
+            || lower.contains("construction")
+            || words.contains(&"code")
+            || words.contains(&"pr")
+            || lower.contains("issue")
+            || lower.contains("dev")
+            || lower.contains("impl")
+            || lower.contains("fix")
+        {
+            return (
+                "builder-construction".to_string(),
+                "implémenter, tester et livrer la fonctionnalité ou le correctif (Construction)"
+                    .to_string(),
+            );
+        }
+
         let prompt_preview = if text.chars().count() > 80 {
             let truncated: String = text.chars().take(77).collect();
             format!("{}...", truncated)
         } else {
             text.to_string()
         };
-        let summary = format!(
-            "exécuter l'instruction suivante : « {} »",
-            prompt_preview.trim()
-        );
-        (agent, summary)
+        (
+            "builder-construction".to_string(),
+            format!(
+                "exécuter l'instruction suivante : « {} »",
+                prompt_preview.trim()
+            ),
+        )
     }
 
     /// Download media from Slack and submit to Whisper for transcription
@@ -859,159 +576,107 @@ mod tests {
     }
 
     #[test]
+    fn test_canonical_broad_agent_mapping() {
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("agent-product-owner"),
+            "architect-inception"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("agent-code-reviewer"),
+            "architect-inception"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("agent-dev-frontend"),
+            "builder-construction"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("agent-dev-backend"),
+            "builder-construction"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("agent-issue-delivery"),
+            "builder-construction"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("opencode-cluster-remediator"),
+            "verifier-operations"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("agent-prod-readiness"),
+            "verifier-operations"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("opencode-leclerc"),
+            "opencode-leclerc"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("opencode-alexa"),
+            "opencode-alexa"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("antigravity-mail"),
+            "antigravity-mail"
+        );
+        assert_eq!(
+            GatekeeperStore::canonical_broad_agent("opencode-deezer"),
+            "opencode-deezer"
+        );
+    }
+
+    #[test]
     fn test_analyze_intent_routing() {
-        // Direct agent target
+        // Specialized domain agents preserved
         let (agent, _) = GatekeeperStore::analyze_intent("opencode-leclerc: ajoute du café");
+        assert_eq!(agent, "opencode-leclerc");
+
+        let (agent, _) =
+            GatekeeperStore::analyze_intent("ajoute des fruits au panier du drive leclerc");
         assert_eq!(agent, "opencode-leclerc");
 
         let (agent, _) =
             GatekeeperStore::analyze_intent("antigravity-mail: résume les mails d'hier");
         assert_eq!(agent, "antigravity-mail");
 
-        let (agent, _) = GatekeeperStore::analyze_intent("opencode-mail: résume les mails d'hier");
-        assert_eq!(agent, "antigravity-mail");
-
-        // Keywords
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("ajoute des fruits au panier du drive leclerc");
-        assert_eq!(agent, "opencode-leclerc");
-
-        let (agent, _) = GatekeeperStore::analyze_intent("regarde si j'ai reçu un mail urgent");
-        assert_eq!(agent, "antigravity-mail");
-
         let (agent, _) =
             GatekeeperStore::analyze_intent("check ma bal et dis moi s'il y a une urgence");
         assert_eq!(agent, "antigravity-mail");
 
-        let (agent, _) = GatekeeperStore::analyze_intent("vérifie les pods du cluster k8s");
-        assert_eq!(agent, "opencode-cluster-remediator");
-
-        let (agent, _) = GatekeeperStore::analyze_intent("corrige le cluster jo3 avec opencode");
-        assert_eq!(agent, "opencode-cluster-remediator");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "opencode-cluster-remediator: répare les pods en erreur",
-        );
-        assert_eq!(agent, "opencode-cluster-remediator");
-
-        let (agent, _) = GatekeeperStore::analyze_intent("fais une review du code de la PR");
-        assert_eq!(agent, "agent-code-reviewer");
-
-        // Deezer / musique (M-Pacer)
-        let (agent, _) = GatekeeperStore::analyze_intent("opencode-deezer: liste mes playlists");
-        assert_eq!(agent, "opencode-deezer");
-
         let (agent, _) = GatekeeperStore::analyze_intent("ajoute cette playlist Deezer");
         assert_eq!(agent, "opencode-deezer");
 
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("prépare la musique pour le transfert USB");
-        assert_eq!(agent, "opencode-deezer");
+        // Broad AI-DLC personas
+        let (agent, _) = GatekeeperStore::analyze_intent(
+            "architect-inception: rédige les specs et le cadrage d'architecture",
+        );
+        assert_eq!(agent, "architect-inception");
 
-        // Mnemosyne RAG
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("opencode-mnemosyne: cherche la doc sur k8s");
-        assert_eq!(agent, "opencode-mnemosyne");
-
-        // Antigravity CLI & Test
-        let (agent, _) = GatekeeperStore::analyze_intent("antigravity-cli: vérifie le dépôt jo3");
-        assert_eq!(agent, "antigravity-cli");
-
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("lance un test avec agy pour valider le profil");
-        assert_eq!(agent, "agent-test-antigravity");
-
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("lance un worker de type google pour analyser jo3");
-        assert_eq!(agent, "antigravity-cli");
-
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("appelle les workers google pour tester le cluster");
-        assert_eq!(agent, "antigravity-cli");
-
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("worker-google: valide les manifestes k8s");
-        assert_eq!(agent, "worker-google");
-
-        let (agent, _) =
-            GatekeeperStore::analyze_intent("mets à jour les PR de mes projets github JZacharie");
-        assert_eq!(agent, "antigravity-pr-updater");
-
-        let (agent, _) = GatekeeperStore::analyze_intent("lance les update de mes projets");
-        assert_eq!(agent, "antigravity-pr-updater");
+        let (agent, _) = GatekeeperStore::analyze_intent("fais une review du code de la PR");
+        assert_eq!(agent, "architect-inception");
 
         let (agent, _) = GatekeeperStore::analyze_intent(
-            "antigravity-pr-updater: rebase les pull requests de jo3 et helmscharts",
+            "fais un triage du backlog et identifie les priorités des issues",
         );
-        assert_eq!(agent, "antigravity-pr-updater");
+        assert_eq!(agent, "architect-inception");
 
-        // Production Readiness & K8s Diagnostician
+        let (agent, _) = GatekeeperStore::analyze_intent("vérifie les pods du cluster k8s");
+        assert_eq!(agent, "verifier-operations");
+
         let (agent, _) = GatekeeperStore::analyze_intent(
             "lance un audit passage en prod Go/No-Go sur le service pylos",
         );
-        assert_eq!(agent, "agent-prod-readiness");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "génère la cartographie synoptique et vérifie le DRP du cluster",
-        );
-        assert_eq!(agent, "agent-prod-readiness");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "agent-k8s-diagnostician: vérifie les états incohérents et la dérive",
-        );
-        assert_eq!(agent, "agent-k8s-diagnostician");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "regarde les news de kusanagi et propose des nouveautés à tester dans le cluster",
-        );
-        assert_eq!(agent, "agent-kusanagi-tech-scout");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "agent-product-owner: priorise et classifie les issues cross-projets JZacharie",
-        );
-        assert_eq!(agent, "agent-product-owner");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "fais un triage du backlog et identifie les priorités des issues avec leurs dépendances",
-        );
-        assert_eq!(agent, "agent-product-owner");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "quoi de neuf sur les 24 dernières heures sur mes dépôts ?",
-        );
-        assert_eq!(agent, "agent-daily-reporter");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "agent-dev-frontend: implémente le composant UI de filtre sur Iris",
-        );
-        assert_eq!(agent, "agent-dev-frontend");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "agent-dev-backend: implémente l'endpoint API sur Pylos",
-        );
-        assert_eq!(agent, "agent-dev-backend");
-
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "agent-issue-delivery: prends l'issue prioritaire, valide en QA et ouvre la PR de mise en prod",
-        );
-        assert_eq!(agent, "agent-issue-delivery");
-
-        let (agent, _) = GatekeeperStore::analyze_intent("lance un dev avec antigravity sur Pylos");
-        assert_eq!(agent, "antigravity-dev");
+        assert_eq!(agent, "verifier-operations");
 
         let (agent, _) =
-            GatekeeperStore::analyze_intent("lancer des dev avec antigravity sur mon system");
-        assert_eq!(agent, "antigravity-dev");
+            GatekeeperStore::analyze_intent("quoi de neuf sur les 24 dernières heures");
+        assert_eq!(agent, "verifier-operations");
 
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "antigravity-dev: clone jo3 et helmscharts et ajoute une feature",
-        );
-        assert_eq!(agent, "antigravity-dev");
+        let (agent, _) =
+            GatekeeperStore::analyze_intent("implémente le composant UI de filtre sur Iris");
+        assert_eq!(agent, "builder-construction");
 
-        let (agent, _) = GatekeeperStore::analyze_intent(
-            "cherche dans la base documentaire et la documentation du cluster",
-        );
-        assert_eq!(agent, "opencode-mnemosyne");
+        let (agent, _) =
+            GatekeeperStore::analyze_intent("builder-construction: implémente l'endpoint API");
+        assert_eq!(agent, "builder-construction");
     }
 
     #[test]
@@ -1029,7 +694,7 @@ mod tests {
 
         let utf8_prompt = "é".repeat(120);
         let (agent, summary) = GatekeeperStore::analyze_intent(&utf8_prompt);
-        assert_eq!(agent, "agent-code-reviewer");
+        assert_eq!(agent, "builder-construction");
         assert!(summary.contains("..."));
     }
 

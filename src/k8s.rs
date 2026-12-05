@@ -543,6 +543,41 @@ for r in repos:
             print(f'⚠️ Échec du push vers {name} après {max_attempts} tentatives: {push_err}')
 "#;
 
+#[derive(Debug, Clone)]
+pub struct HandoffMetadata {
+    pub workflow_id: String,
+    pub handoff_depth: u8,
+    pub max_depth: u8,
+    pub visited_agents: Vec<String>,
+}
+
+/// Builds bounded handoff environment variables for K8s agent Jobs, replacing the global
+/// `PREVENT_AGENT_RECURSION=true` block with depth- and cycle-aware controls.
+pub fn build_handoff_env_vars(handoff: Option<&HandoffMetadata>) -> Vec<serde_json::Value> {
+    match handoff {
+        Some(h) => {
+            let allow_handoff = h.handoff_depth < h.max_depth;
+            vec![
+                json!({ "name": "AMARAKI_WORKFLOW_ID", "value": h.workflow_id }),
+                json!({ "name": "AMARAKI_HANDOFF_DEPTH", "value": h.handoff_depth.to_string() }),
+                json!({ "name": "AMARAKI_MAX_DEPTH", "value": h.max_depth.to_string() }),
+                json!({ "name": "AMARAKI_HANDOFF_VISITED_AGENTS", "value": h.visited_agents.join(",") }),
+                json!({ "name": "ALLOW_BOUNDED_HANDOFF", "value": if allow_handoff { "true" } else { "false" } }),
+                json!({ "name": "PREVENT_AGENT_RECURSION", "value": if allow_handoff { "false" } else { "true" } }),
+            ]
+        }
+        None => {
+            let max_depth = crate::workflow::DEFAULT_MAX_HANDOFF_DEPTH;
+            vec![
+                json!({ "name": "AMARAKI_HANDOFF_DEPTH", "value": "0" }),
+                json!({ "name": "AMARAKI_MAX_DEPTH", "value": max_depth.to_string() }),
+                json!({ "name": "ALLOW_BOUNDED_HANDOFF", "value": "true" }),
+                json!({ "name": "PREVENT_AGENT_RECURSION", "value": "false" }),
+            ]
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_agent_job_with_context(
     client: &kube::Client,
@@ -566,6 +601,36 @@ pub async fn spawn_agent_job_with_context(
         metrics,
         aidlc_state_md,
         None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_agent_job_with_handoff(
+    client: &kube::Client,
+    ns: &str,
+    agent_runner_image: &str,
+    agent_name: &str,
+    prompt: &str,
+    channel: &str,
+    thread_ts: &str,
+    metrics: &MetricsStore,
+    aidlc_state_md: Option<&str>,
+    handoff: Option<&HandoffMetadata>,
+) -> Result<String, kube::Error> {
+    spawn_agent_job_internal(
+        client,
+        ns,
+        agent_runner_image,
+        agent_name,
+        prompt,
+        channel,
+        thread_ts,
+        metrics,
+        aidlc_state_md,
+        None,
+        handoff,
     )
     .await
 }
@@ -593,6 +658,7 @@ pub async fn spawn_agent_job_with_issue(
         metrics,
         None,
         issue_context,
+        None,
     )
     .await
 }
@@ -609,6 +675,7 @@ async fn spawn_agent_job_internal(
     metrics: &MetricsStore,
     aidlc_state_md: Option<&str>,
     issue_context: Option<&crate::metrics::IssueContext>,
+    handoff: Option<&HandoffMetadata>,
 ) -> Result<String, kube::Error> {
     let jobs: Api<Job> = Api::namespaced(client.clone(), ns);
     let short_uuid = &uuid::Uuid::new_v4().to_string()[..8];
@@ -683,8 +750,8 @@ async fn spawn_agent_job_internal(
         json!({ "name": "AMARAKI_JOB_ID", "value": job_id }),
         json!({ "name": "ARAMAKI_JOB_ID", "value": job_id }),
         json!({ "name": "MAX_AGENT_ITERATIONS", "value": max_iterations.to_string() }),
-        json!({ "name": "PREVENT_AGENT_RECURSION", "value": "true" }),
     ];
+    env_list.extend(build_handoff_env_vars(handoff));
 
     if is_antigravity {
         let primary_user = std::env::var("ANTIGRAVITY_USER")
@@ -3915,6 +3982,55 @@ Erreur réseau lors de l'appel MCP.\n\
             data.get("aidlc-state.md").map(String::as_str),
             Some(state_md)
         );
+    }
+
+    #[test]
+    fn test_build_handoff_env_vars_bounded_depth() {
+        let envs_default = build_handoff_env_vars(None);
+        let find_val = |envs: &[serde_json::Value], name: &str| -> String {
+            envs.iter()
+                .find(|e| e["name"] == name)
+                .and_then(|e| e["value"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(find_val(&envs_default, "AMARAKI_HANDOFF_DEPTH"), "0");
+        assert_eq!(find_val(&envs_default, "AMARAKI_MAX_DEPTH"), "3");
+        assert_eq!(find_val(&envs_default, "ALLOW_BOUNDED_HANDOFF"), "true");
+        assert_eq!(find_val(&envs_default, "PREVENT_AGENT_RECURSION"), "false");
+
+        let meta_mid = HandoffMetadata {
+            workflow_id: "wf-abc123".to_string(),
+            handoff_depth: 1,
+            max_depth: 3,
+            visited_agents: vec![
+                "architect-inception".to_string(),
+                "builder-construction".to_string(),
+            ],
+        };
+        let envs_mid = build_handoff_env_vars(Some(&meta_mid));
+        assert_eq!(find_val(&envs_mid, "AMARAKI_WORKFLOW_ID"), "wf-abc123");
+        assert_eq!(find_val(&envs_mid, "AMARAKI_HANDOFF_DEPTH"), "1");
+        assert_eq!(
+            find_val(&envs_mid, "AMARAKI_HANDOFF_VISITED_AGENTS"),
+            "architect-inception,builder-construction"
+        );
+        assert_eq!(find_val(&envs_mid, "ALLOW_BOUNDED_HANDOFF"), "true");
+        assert_eq!(find_val(&envs_mid, "PREVENT_AGENT_RECURSION"), "false");
+
+        let meta_limit = HandoffMetadata {
+            workflow_id: "wf-abc123".to_string(),
+            handoff_depth: 3,
+            max_depth: 3,
+            visited_agents: vec![
+                "architect-inception".to_string(),
+                "builder-construction".to_string(),
+                "verifier-operations".to_string(),
+            ],
+        };
+        let envs_limit = build_handoff_env_vars(Some(&meta_limit));
+        assert_eq!(find_val(&envs_limit, "ALLOW_BOUNDED_HANDOFF"), "false");
+        assert_eq!(find_val(&envs_limit, "PREVENT_AGENT_RECURSION"), "true");
     }
 
     #[test]

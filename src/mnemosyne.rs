@@ -622,6 +622,76 @@ impl MnemosyneClient {
         }
         latest_by_id.into_values().collect()
     }
+
+    /// Persists the shared `workflow_context` (resolved questions, decisions, architecture plans, artifacts)
+    /// to Mnemosyne (`/api/v1/memories`) so downstream phase agents can retrieve it across K8s Jobs.
+    pub fn save_workflow_context(
+        &self,
+        workflow_id: &str,
+        phase: &str,
+        agent_name: &str,
+        ctx: &crate::workflow::WorkflowContext,
+    ) {
+        let client = self.decision_client.clone();
+        let target_url = format!("{}/api/v1/memories", self.base_url);
+        let api_key = self.api_key.clone();
+        let content = match serde_json::to_string(ctx) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let wf_tag = format!("aidlc-workflow-context:{}", workflow_id);
+        let payload = serde_json::json!({
+            "title": wf_tag,
+            "content": content,
+            "type": "aidlc_workflow_context",
+            "tags": ["aidlc-workflow-context", workflow_id, normalize_aidlc_phase(phase), agent_name],
+            "metadata": {
+                "workflow_id": workflow_id,
+                "phase": normalize_aidlc_phase(phase),
+                "agent_name": agent_name,
+            }
+        });
+
+        tokio::spawn(async move {
+            let mut req = client.post(&target_url).json(&payload);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            if let Err(e) = req.send().await {
+                debug!(
+                    "[MNEMOSYNE] Persistance workflow_context ignorée (Mnemosyne indisponible: {})",
+                    e
+                );
+            }
+        });
+    }
+
+    /// Loads the latest shared `WorkflowContext` for a given `workflow_id` from Mnemosyne.
+    pub async fn load_workflow_context(
+        &self,
+        workflow_id: &str,
+    ) -> Option<crate::workflow::WorkflowContext> {
+        let query = url_encode_query(&format!("aidlc-workflow-context:{}", workflow_id));
+        let search_url = format!("{}/api/v1/search?q={}&limit=10", self.base_url, query);
+        let mut req = self.decision_client.get(&search_url);
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.json::<serde_json::Value>().await.ok()?;
+        for item in extract_candidates(&body) {
+            if let Some(content) = item.get("content").and_then(|v| v.as_str()) {
+                if let Ok(ctx) = serde_json::from_str::<crate::workflow::WorkflowContext>(content) {
+                    return Some(ctx);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn extract_candidates(body: &serde_json::Value) -> Vec<&serde_json::Value> {

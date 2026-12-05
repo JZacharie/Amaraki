@@ -974,7 +974,22 @@ async fn process_agent_request(
             return Ok(());
         }
 
-        match k8s::spawn_agent_job_with_context(
+        let handoff_meta = if let Some(ref wf_id) = workflow_id {
+            state
+                .workflows
+                .get(wf_id)
+                .await
+                .map(|wf| k8s::HandoffMetadata {
+                    workflow_id: wf.id.clone(),
+                    handoff_depth: wf.handoff_depth,
+                    max_depth: wf.max_depth,
+                    visited_agents: wf.visited_agents(),
+                })
+        } else {
+            None
+        };
+
+        match k8s::spawn_agent_job_with_handoff(
             client,
             &state.namespace,
             &state.agent_runner_image,
@@ -984,6 +999,7 @@ async fn process_agent_request(
             &thread_id,
             &state.metrics,
             aidlc_state_md.as_deref(),
+            handoff_meta.as_ref(),
         )
         .await
         {
