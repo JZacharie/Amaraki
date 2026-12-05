@@ -368,6 +368,56 @@ pub fn agent_node_selector() -> serde_json::Map<String, serde_json::Value> {
         })
 }
 
+/// Builds Pod `affinity` for spawned agent Jobs:
+/// - `podAntiAffinity` (preferred) spreads concurrent Jobs across nodes.
+/// - `nodeAffinity` (required) excludes any nodes listed in `AGENT_EXCLUDED_NODES`.
+pub fn build_agent_affinity() -> serde_json::Value {
+    let excluded: Vec<String> = std::env::var("AGENT_EXCLUDED_NODES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    build_agent_affinity_with_excluded(&excluded)
+}
+
+pub fn build_agent_affinity_with_excluded(excluded_nodes: &[String]) -> serde_json::Value {
+    let pod_anti_affinity = json!({
+        "preferredDuringSchedulingIgnoredDuringExecution": [{
+            "weight": 100,
+            "podAffinityTerm": {
+                "labelSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/managed-by": "amaraki"
+                    }
+                },
+                "topologyKey": "kubernetes.io/hostname"
+            }
+        }]
+    });
+
+    if excluded_nodes.is_empty() {
+        json!({
+            "podAntiAffinity": pod_anti_affinity
+        })
+    } else {
+        json!({
+            "podAntiAffinity": pod_anti_affinity,
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [{
+                        "matchExpressions": [{
+                            "key": "kubernetes.io/hostname",
+                            "operator": "NotIn",
+                            "values": excluded_nodes
+                        }]
+                    }]
+                }
+            }
+        })
+    }
+}
+
 /// Builds a companion ConfigMap holding the full untruncated prompt and optional `aidlc-state.md`
 /// so agent Jobs are not constrained by the 4000-char CLI/env preview limit.
 pub fn build_job_context_configmap(
@@ -994,6 +1044,7 @@ async fn spawn_agent_job_internal(
 
     // Force l'architecture des Jobs pilotés par Amaraki (amd64 par défaut).
     let node_selector = agent_node_selector();
+    let affinity = build_agent_affinity();
 
     let mut volume_mounts = vec![json!({
         "name": "agent-config",
@@ -1108,12 +1159,13 @@ async fn spawn_agent_job_internal(
         },
         "spec": {
             "activeDeadlineSeconds": active_deadline_seconds,
-            "ttlSecondsAfterFinished": 86400,
+            "ttlSecondsAfterFinished": 3600,
             "template": {
                 "spec": {
                     "restartPolicy": "Never",
                     "serviceAccountName": service_account_name,
                     "nodeSelector": node_selector,
+                    "affinity": affinity,
                     "imagePullSecrets": pull_secrets_vec,
                     "securityContext": {
                         "runAsNonRoot": true,
