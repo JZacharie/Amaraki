@@ -20,7 +20,18 @@ fn default_actor_type() -> String {
 }
 
 fn default_sensitivity_level() -> String {
-    "internal".to_string()
+    "medium".to_string()
+}
+
+/// Normalizes any legacy or external sensitivity label onto Mnemosyne's strict
+/// `low | medium | high | critical` enum so `POST /api/v1/actors` never fails with 400.
+pub fn normalize_sensitivity_level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" | "public" => "low",
+        "high" | "restricted" => "high",
+        "critical" | "secret" => "critical",
+        _ => "medium",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,7 +119,8 @@ impl AgentRegistry {
                 url: payload.url,
                 actor_type: payload.actor_type,
                 capabilities: payload.capabilities,
-                sensitivity_level: payload.sensitivity_level,
+                sensitivity_level: normalize_sensitivity_level(&payload.sensitivity_level)
+                    .to_string(),
                 wave: payload.wave,
                 registered_at,
                 updated_at: now,
@@ -296,11 +308,15 @@ pub async fn get_agent_routing_handler(
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| "http://pylos.pylos.svc.cluster.local:8080".to_string());
 
-    // 1. Resolve sensitivity_level from local registry first, then Mnemosyne /api/v1/actors/{name}
+    // 1. Resolve sensitivity_level from local registry first, then Mnemosyne /api/v1/actors/by-name/{name}
     let sensitivity_level = if let Some(agent) = registry.get(&name).await {
         agent.sensitivity_level
     } else {
-        let actor_url = format!("{}/api/v1/actors/{}", registry.mnemosyne_url, name);
+        let encoded_name = crate::mnemosyne::url_encode_query(&name);
+        let actor_url = format!(
+            "{}/api/v1/actors/by-name/{}",
+            registry.mnemosyne_url, encoded_name
+        );
         let mut req = registry.http_client.get(&actor_url);
         if let Ok(key) = std::env::var("AMARAKI_API_KEY") {
             if !key.trim().is_empty() {
@@ -316,10 +332,10 @@ pub async fn get_agent_routing_handler(
                     v.get("sensitivity_level")
                         .or_else(|| v.get("actor").and_then(|a| a.get("sensitivity_level")))
                         .and_then(|s| s.as_str())
-                        .map(|s| s.to_string())
+                        .map(|s| normalize_sensitivity_level(s).to_string())
                 })
-                .unwrap_or_else(|| "internal".to_string()),
-            _ => "internal".to_string(),
+                .unwrap_or_else(|| "medium".to_string()),
+            _ => "medium".to_string(),
         }
     };
 
@@ -610,5 +626,92 @@ mod tests {
             .unwrap();
         assert_eq!(low_resp.target, "cloud_direct");
         assert_eq!(low_resp.mode, "direct_cloud");
+    }
+
+    #[test]
+    fn test_default_and_normalized_sensitivity_levels() {
+        assert_eq!(default_sensitivity_level(), "medium");
+        assert_eq!(normalize_sensitivity_level("internal"), "medium");
+        assert_eq!(normalize_sensitivity_level("MEDIUM"), "medium");
+        assert_eq!(normalize_sensitivity_level("public"), "low");
+        assert_eq!(normalize_sensitivity_level("restricted"), "high");
+        assert_eq!(normalize_sensitivity_level("secret"), "critical");
+        assert_eq!(normalize_sensitivity_level("unknown"), "medium");
+    }
+
+    #[tokio::test]
+    async fn test_routing_fallback_queries_actors_by_name_and_defaults_to_medium() {
+        let called_paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let decisions = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let paths_clone = called_paths.clone();
+        let decs_clone = decisions.clone();
+
+        let mock_mnemosyne = Router::new()
+            .route(
+                "/api/v1/actors/by-name/:name",
+                get(move |Path(name): Path<String>| {
+                    let paths = paths_clone.clone();
+                    async move {
+                        paths
+                            .lock()
+                            .await
+                            .push(format!("/api/v1/actors/by-name/{}", name));
+                        Json(serde_json::json!({
+                            "id": 7,
+                            "name": name,
+                            "sensitivity_level": "high"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/decisions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let decs = decs_clone.clone();
+                    async move {
+                        decs.lock().await.push(body);
+                        StatusCode::CREATED
+                    }
+                }),
+            );
+
+        let mnemo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mnemo_addr = mnemo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(mnemo_listener, mock_mnemosyne).await.unwrap();
+        });
+
+        let registry = Arc::new(AgentRegistry::with_mnemosyne_url(format!(
+            "http://{}",
+            mnemo_addr
+        )));
+        let base_url = spawn_test_router(registry).await;
+        let client = reqwest::Client::new();
+
+        let resp: RoutingDecision = client
+            .get(format!("{}/api/agents/motoko/routing", base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.sensitivity_level, "high");
+        assert_eq!(resp.target, "pylos");
+
+        let paths = called_paths.lock().await;
+        assert_eq!(paths.as_slice(), &["/api/v1/actors/by-name/motoko"]);
+
+        for _ in 0..20 {
+            if !decisions.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let decs = decisions.lock().await;
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0]["decision_type"], "routing_change");
+        assert_eq!(decs[0]["status"], "executed");
     }
 }
