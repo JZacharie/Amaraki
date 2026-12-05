@@ -3391,6 +3391,7 @@ mod tests {
                     quota_5h_tokens: 5_000_000,
                     quota_24h_tokens: 20_000_000,
                     timeout: std::time::Duration::from_millis(200),
+                    quota_cache_path: None,
                 },
             )),
         })

@@ -20,6 +20,7 @@ const DEFAULT_ACCOUNTS: [&str; 9] = [
 const DEFAULT_QUOTA_5H_TOKENS: u64 = 5_000_000;
 const DEFAULT_QUOTA_24H_TOKENS: u64 = 20_000_000;
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_QUOTA_CACHE_PATH: &str = "/mnt/antigravity-auth/.quota-cache.json";
 const LOW_THRESHOLD_PERCENT: f64 = 75.0;
 const SATURATED_THRESHOLD_PERCENT: f64 = 95.0;
 
@@ -31,6 +32,7 @@ pub struct QuotaConfig {
     pub quota_5h_tokens: u64,
     pub quota_24h_tokens: u64,
     pub timeout: Duration,
+    pub quota_cache_path: Option<String>,
 }
 
 impl QuotaConfig {
@@ -76,6 +78,12 @@ impl QuotaConfig {
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_TIMEOUT_MS);
 
+        let quota_cache_path = std::env::var("ANTIGRAVITY_QUOTA_CACHE_PATH")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| Some(DEFAULT_QUOTA_CACHE_PATH.to_string()));
+
         Self {
             openobserve_url,
             openobserve_auth,
@@ -83,6 +91,7 @@ impl QuotaConfig {
             quota_5h_tokens,
             quota_24h_tokens,
             timeout: Duration::from_millis(timeout_ms),
+            quota_cache_path,
         }
     }
 }
@@ -131,6 +140,33 @@ impl WindowUsage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoogleQuotaGroup {
+    pub name: String,
+    pub remaining_percent: f64,
+    #[serde(default)]
+    pub reset_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoogleQuotaSnapshot {
+    pub remaining_percent: f64,
+    #[serde(default)]
+    pub reset_time: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<GoogleQuotaGroup>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct GoogleQuotaCacheFile {
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    accounts: HashMap<String, GoogleQuotaSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AccountQuota {
     pub email: String,
     pub role: String,
@@ -145,6 +181,8 @@ pub struct AccountQuota {
     pub window_5h: WindowUsage,
     pub window_24h: WindowUsage,
     pub recent_429_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_quota: Option<GoogleQuotaSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,6 +264,8 @@ impl AntigravityQuotaClient {
         let sql_events_429 = r#"SELECT "user", COUNT(*) AS rate_limit_errors FROM antigravity_events WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY "user""#;
         let sql_tools_429 = r#"SELECT "user", COUNT(*) AS rate_limit_errors FROM antigravity_tool_calls WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY "user""#;
 
+        let google_cache = self.read_google_quota_cache();
+
         let (res_5h, res_24h, res_events_429, res_tools_429) = tokio::join!(
             self.query_sql(sql_usage, start_5h_us, now_us),
             self.query_sql(sql_usage, start_24h_us, now_us),
@@ -233,20 +273,32 @@ impl AntigravityQuotaClient {
             self.query_sql(sql_tools_429, start_5h_us, now_us),
         );
 
+        let mut openobserve_ok = true;
         let hits_5h = match res_5h {
             Ok(hits) => hits,
             Err(err) => {
                 warn!("[QUOTA] OpenObserve 5h query failed: {}", err);
-                return self.degraded_response(checked_at, err);
+                if google_cache.accounts.is_empty() {
+                    return self.degraded_response(checked_at, err);
+                }
+                openobserve_ok = false;
+                vec![]
             }
         };
 
-        let hits_24h = match res_24h {
-            Ok(hits) => hits,
-            Err(err) => {
-                warn!("[QUOTA] OpenObserve 24h query failed: {}", err);
-                return self.degraded_response(checked_at, err);
+        let hits_24h = if openobserve_ok {
+            match res_24h {
+                Ok(hits) => hits,
+                Err(err) => {
+                    warn!("[QUOTA] OpenObserve 24h query failed: {}", err);
+                    if google_cache.accounts.is_empty() {
+                        return self.degraded_response(checked_at, err);
+                    }
+                    vec![]
+                }
             }
+        } else {
+            vec![]
         };
 
         let usage_5h_map = parse_usage_hits(&hits_5h);
@@ -277,9 +329,30 @@ impl AntigravityQuotaClient {
 
             let window_5h = WindowUsage::from_raw(&raw_5h, self.config.quota_5h_tokens);
             let window_24h = WindowUsage::from_raw(&raw_24h, self.config.quota_24h_tokens);
-            let usage_percent = window_5h.usage_percent.max(window_24h.usage_percent);
+            let mut google_quota = google_cache.accounts.get(email).cloned();
+            if let Some(ref mut gq) = google_quota {
+                if gq.updated_at.is_none() {
+                    gq.updated_at = google_cache.updated_at.clone();
+                }
+            }
+            let oo_usage_percent = window_5h.usage_percent.max(window_24h.usage_percent);
+            let google_used_percent = google_quota
+                .as_ref()
+                .map(|gq| {
+                    ((100.0 - gq.remaining_percent).clamp(0.0, 100.0) * 100.0).round() / 100.0
+                })
+                .unwrap_or(0.0);
+            let usage_percent = oo_usage_percent.max(google_used_percent);
 
-            let status = if recent_429_errors > 0 || usage_percent >= SATURATED_THRESHOLD_PERCENT {
+            let google_saturated = google_quota
+                .as_ref()
+                .map(|gq| gq.remaining_percent <= 0.0)
+                .unwrap_or(false);
+
+            let status = if google_saturated
+                || recent_429_errors > 0
+                || usage_percent >= SATURATED_THRESHOLD_PERCENT
+            {
                 "SATURATED"
             } else if usage_percent >= LOW_THRESHOLD_PERCENT {
                 "LOW"
@@ -302,6 +375,7 @@ impl AntigravityQuotaClient {
                 window_5h,
                 window_24h,
                 recent_429_errors,
+                google_quota,
             });
         }
 
@@ -393,6 +467,16 @@ impl AntigravityQuotaClient {
         Ok(parsed.hits)
     }
 
+    fn read_google_quota_cache(&self) -> GoogleQuotaCacheFile {
+        let Some(ref path) = self.config.quota_cache_path else {
+            return GoogleQuotaCacheFile::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return GoogleQuotaCacheFile::default();
+        };
+        serde_json::from_str::<GoogleQuotaCacheFile>(&raw).unwrap_or_default()
+    }
+
     fn degraded_response(&self, checked_at: String, error: String) -> AntigravityQuotaResponse {
         let accounts = self
             .config
@@ -417,6 +501,7 @@ impl AntigravityQuotaClient {
                     window_5h,
                     window_24h,
                     recent_429_errors: 0,
+                    google_quota: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -588,6 +673,7 @@ mod tests {
             quota_5h_tokens: 1_000_000,
             quota_24h_tokens: 4_000_000,
             timeout: Duration::from_secs(2),
+            quota_cache_path: None,
         }
     }
 
@@ -758,5 +844,54 @@ mod tests {
         assert_eq!(resp.status, "UNKNOWN");
         let serialized = serde_json::to_string(&resp).unwrap();
         assert!(!serialized.contains("c2VjcmV0LXRva2Vu"));
+    }
+
+    #[tokio::test]
+    async fn test_quota_uses_real_google_cache_even_if_openobserve_unreachable() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("amaraki-quota-cache-{}.json", uuid::Uuid::new_v4()));
+        let cache_json = r#"{
+            "updated_at": "2026-12-05T16:20:00Z",
+            "accounts": {
+                "joseph.zacharie.ai3@gmail.com": {
+                    "remaining_percent": 12.5,
+                    "reset_time": "2026-12-12T09:56:25Z",
+                    "groups": [{"name": "Gemini Models", "remaining_percent": 12.5, "reset_time": "2026-12-12T09:56:25Z"}]
+                },
+                "joseph.zacharie@gmail.com": {
+                    "remaining_percent": 100.0,
+                    "reset_time": "2026-12-12T16:21:47Z",
+                    "groups": [{"name": "Gemini Models", "remaining_percent": 100.0}]
+                }
+            }
+        }"#;
+        std::fs::write(&tmp_path, cache_json).unwrap();
+
+        let mut cfg = test_config("http://127.0.0.1:1".to_string());
+        cfg.timeout = Duration::from_millis(150);
+        cfg.quota_cache_path = Some(tmp_path.to_string_lossy().to_string());
+        let client = AntigravityQuotaClient::with_config(cfg);
+        let resp = client.fetch_quota().await;
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert!(resp.telemetry_available);
+        assert_eq!(resp.status, "LOW");
+        assert!(resp.can_launch);
+        assert_eq!(
+            resp.recommended_account.as_deref(),
+            Some("joseph.zacharie@gmail.com")
+        );
+        assert_eq!(resp.accounts[0].status, "LOW");
+        assert_eq!(resp.accounts[0].usage_percent, 87.5);
+        assert_eq!(
+            resp.accounts[0]
+                .google_quota
+                .as_ref()
+                .unwrap()
+                .remaining_percent,
+            12.5
+        );
+        assert_eq!(resp.accounts[1].status, "OK");
+        assert_eq!(resp.accounts[1].usage_percent, 0.0);
     }
 }
