@@ -72,30 +72,38 @@ pub async fn dashboard_stats_handler(State(state): State<Arc<WebState>>) -> impl
     Json(summary)
 }
 
+async fn is_reports_authorized(auth: &AuthConfig, headers: &HeaderMap) -> bool {
+    let client_ip = crate::auth::extract_client_ip(headers);
+    if client_ip == "cluster-local" {
+        return true;
+    }
+
+    if let Some(token) = crate::auth::extract_session_cookie(headers) {
+        auth.validate_token(&token).await.is_some()
+    } else if let Some(token) = crate::auth::extract_bearer_token(headers) {
+        auth.validate_api_key(&token) || auth.validate_token(&token).await.is_some()
+    } else if let Some((user, pass)) = crate::auth::extract_basic_auth(headers) {
+        auth.validate_credentials(&user, &pass)
+    } else {
+        false
+    }
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": "Authentification requise" })),
+    )
+        .into_response()
+}
+
 // Agent mission & upgrade reports API (public for cluster-local Iris, auth required externally)
 pub async fn agent_reports_handler(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,
 ) -> Response {
-    let client_ip = crate::auth::extract_client_ip(&headers);
-    if client_ip != "cluster-local" {
-        let is_authed = if let Some(token) = crate::auth::extract_session_cookie(&headers) {
-            state.auth.validate_token(&token).await.is_some()
-        } else if let Some(token) = crate::auth::extract_bearer_token(&headers) {
-            state.auth.validate_api_key(&token) || state.auth.validate_token(&token).await.is_some()
-        } else if let Some((user, pass)) = crate::auth::extract_basic_auth(&headers) {
-            state.auth.validate_credentials(&user, &pass)
-        } else {
-            false
-        };
-
-        if !is_authed {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Authentification requise" })),
-            )
-                .into_response();
-        }
+    if !is_reports_authorized(&state.auth, &headers).await {
+        return unauthorized_response();
     }
 
     let reports = state.metrics.get_recent_executions().await;
@@ -104,6 +112,265 @@ pub async fn agent_reports_handler(
         "reports": reports
     }))
     .into_response()
+}
+
+#[derive(serde::Serialize)]
+pub struct RunningJobView {
+    pub job_id: String,
+    pub pod_name: Option<String>,
+    pub agent_name: String,
+    pub model: String,
+    pub channel: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub elapsed_secs: u64,
+    pub issue: Option<crate::metrics::IssueContext>,
+    pub pod_metrics: Option<crate::k8s::PodMemoryMetrics>,
+    pub token_usage: crate::openobserve::TokenUsageSummary,
+}
+
+#[derive(Deserialize)]
+pub struct JobLogsQuery {
+    pub tail: Option<i64>,
+}
+
+fn is_valid_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id.len() <= 128
+        && job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+/// Retourne la liste des jobs agents actuellement en cours d'exécution, enrichie avec
+/// l'issue liée, la durée écoulée, la mémoire du pod K8s et les tokens OpenObserve.
+pub async fn running_jobs_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_reports_authorized(&state.auth, &headers).await {
+        return unauthorized_response();
+    }
+
+    let now = chrono::Utc::now();
+    let store_running = state.metrics.get_running_executions().await;
+
+    struct PendingJob {
+        job_id: String,
+        pod_name: Option<String>,
+        agent_name: String,
+        model: String,
+        channel: String,
+        started_at: chrono::DateTime<chrono::Utc>,
+        issue: Option<crate::metrics::IssueContext>,
+        memory_limit_bytes: Option<u64>,
+    }
+
+    let mut by_id: std::collections::BTreeMap<String, PendingJob> =
+        std::collections::BTreeMap::new();
+
+    for exec in store_running {
+        by_id.insert(
+            exec.id.clone(),
+            PendingJob {
+                job_id: exec.id,
+                pod_name: exec.pod_name,
+                agent_name: exec.agent_name,
+                model: exec.model,
+                channel: exec.channel,
+                started_at: exec.started_at,
+                issue: exec.issue,
+                memory_limit_bytes: None,
+            },
+        );
+    }
+
+    let mut pod_usage_map = std::collections::HashMap::new();
+    if let Some(ref client) = state.k8s_client {
+        if let Ok(k8s_jobs) = crate::k8s::list_active_amaraki_jobs(client, &state.namespace).await {
+            for kj in k8s_jobs {
+                by_id
+                    .entry(kj.job_id.clone())
+                    .and_modify(|existing| {
+                        if existing.pod_name.is_none() {
+                            existing.pod_name = kj.pod_name.clone();
+                        }
+                        if existing.issue.is_none() {
+                            existing.issue = kj.issue.clone();
+                        }
+                        if existing.memory_limit_bytes.is_none() {
+                            existing.memory_limit_bytes = kj.memory_limit_bytes;
+                        }
+                    })
+                    .or_insert_with(|| PendingJob {
+                        job_id: kj.job_id,
+                        pod_name: kj.pod_name,
+                        agent_name: kj.agent_name,
+                        model: kj.model,
+                        channel: kj.channel,
+                        started_at: kj.started_at,
+                        issue: kj.issue,
+                        memory_limit_bytes: kj.memory_limit_bytes,
+                    });
+            }
+        }
+        if !by_id.is_empty() {
+            pod_usage_map = crate::k8s::fetch_pod_memory_metrics(client, &state.namespace).await;
+        }
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (_, pj) in by_id {
+        let elapsed_secs = now
+            .signed_duration_since(pj.started_at)
+            .num_seconds()
+            .max(0) as u64;
+        let usage_bytes = pj
+            .pod_name
+            .as_ref()
+            .and_then(|pn| pod_usage_map.get(pn).copied());
+        let pod_metrics = crate::k8s::build_pod_memory_metrics(usage_bytes, pj.memory_limit_bytes);
+
+        join_set.spawn(async move {
+            let token_usage = crate::openobserve::fetch_job_token_usage(
+                None,
+                None,
+                &pj.job_id,
+                pj.pod_name.as_deref(),
+                pj.started_at,
+            )
+            .await;
+
+            RunningJobView {
+                job_id: pj.job_id,
+                pod_name: pj.pod_name,
+                agent_name: pj.agent_name,
+                model: pj.model,
+                channel: pj.channel,
+                started_at: pj.started_at,
+                elapsed_secs,
+                issue: pj.issue,
+                pod_metrics,
+                token_usage,
+            }
+        });
+    }
+
+    let mut jobs = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(job_view) = res {
+            jobs.push(job_view);
+        }
+    }
+
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.started_at));
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "count": jobs.len(),
+        "jobs": jobs
+    }))
+    .into_response()
+}
+
+/// Retourne les dernières lignes de logs du pod associé à un Job Amaraki,
+/// avec détection automatique du conteneur actif et masquage des secrets.
+pub async fn job_logs_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    Query(query): Query<JobLogsQuery>,
+) -> Response {
+    if !is_reports_authorized(&state.auth, &headers).await {
+        return unauthorized_response();
+    }
+
+    if !is_valid_job_id(&job_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Identifiant de job invalide",
+                "job_id": job_id
+            })),
+        )
+            .into_response();
+    }
+
+    let tail = query.tail.unwrap_or(250).clamp(1, 5000);
+
+    if let Some(ref client) = state.k8s_client {
+        match crate::k8s::get_job_pod_logs_with_options(client, &state.namespace, &job_id, tail)
+            .await
+        {
+            Ok((pod_name, container, raw_logs)) => {
+                let exec = state.metrics.get_execution(&job_id).await;
+                if pod_name.is_none() && exec.is_none() {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "error": "Job introuvable",
+                            "job_id": job_id
+                        })),
+                    )
+                        .into_response();
+                }
+                let effective_logs = if raw_logs.is_empty() {
+                    exec.and_then(|e| e.report_output).unwrap_or_default()
+                } else {
+                    raw_logs
+                };
+                let redacted = crate::k8s::redact_secrets(&effective_logs);
+                let lines: Vec<&str> = redacted.lines().collect();
+                return Json(serde_json::json!({
+                    "status": "ok",
+                    "job_id": job_id,
+                    "pod_name": pod_name,
+                    "container": container,
+                    "tail": tail,
+                    "logs": redacted,
+                    "lines": lines
+                }))
+                .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": format!("Impossible de récupérer les logs Kubernetes: {}", e),
+                        "job_id": job_id
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Some(exec) = state.metrics.get_execution(&job_id).await {
+        let raw_logs = exec.report_output.unwrap_or_default();
+        let redacted = crate::k8s::redact_secrets(&raw_logs);
+        let all_lines: Vec<&str> = redacted.lines().collect();
+        let skip = all_lines.len().saturating_sub(tail as usize);
+        let tailed_lines = all_lines[skip..].to_vec();
+        let tailed_logs = tailed_lines.join("\n");
+        return Json(serde_json::json!({
+            "status": "ok",
+            "job_id": job_id,
+            "pod_name": exec.pod_name,
+            "container": serde_json::Value::Null,
+            "tail": tail,
+            "logs": tailed_logs,
+            "lines": tailed_lines
+        }))
+        .into_response();
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": "Job introuvable",
+            "job_id": job_id
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -3169,5 +3436,130 @@ mod tests {
         assert!(DASHBOARD_HTML.contains("capSkillsCatalog"));
         assert!(DASHBOARD_HTML.contains("btnPreviewGitOps"));
         assert!(DASHBOARD_HTML.contains("btnSubmitGitOpsPr"));
+    }
+
+    #[tokio::test]
+    async fn test_running_jobs_and_logs_endpoints() {
+        let state = build_test_web_state().await;
+        state
+            .metrics
+            .record_agent_spawn(
+                "agent-issue-delivery-abc123",
+                "agent-issue-delivery",
+                "Gemini 4 Hydrogen (Medium)",
+                "api-v1-trigger",
+                "Traite JZacharie/Amaraki#30",
+            )
+            .await;
+        state
+            .metrics
+            .set_execution_context(
+                "agent-issue-delivery-abc123",
+                Some(crate::metrics::IssueContext {
+                    repo: Some("JZacharie/Amaraki".to_string()),
+                    number: Some(30),
+                    url: Some("https://github.com/JZacharie/Amaraki/issues/30".to_string()),
+                    title: None,
+                    source: Some("jira-pr-validator".to_string()),
+                }),
+                Some("agent-issue-delivery-abc123-xyz".to_string()),
+            )
+            .await;
+
+        state
+            .metrics
+            .record_agent_spawn(
+                "job-finished-1",
+                "batou",
+                "gemini-3-flash",
+                "#ai",
+                "Done task",
+            )
+            .await;
+        state
+            .metrics
+            .record_agent_completion("job-finished-1", true, Some(4.0))
+            .await;
+        state
+            .metrics
+            .record_agent_report(
+                "job-finished-1",
+                true,
+                "OK".to_string(),
+                "line1\nGITHUB_TOKEN=ghp_superSecret123456789\nline3".to_string(),
+            )
+            .await;
+
+        let app = Router::new()
+            .route("/api/jobs/running", get(running_jobs_handler))
+            .route("/api/jobs/:job_id/logs", get(job_logs_handler))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // 1. Unauthorized when external IP (X-Forwarded-For public) and no creds
+        let unauth_resp = client
+            .get(format!("{}/api/jobs/running", base))
+            .header("X-Forwarded-For", "8.8.8.8")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authorized via cluster-local (default 127.0.0.1 without X-Forwarded-For)
+        let running_resp = client
+            .get(format!("{}/api/jobs/running", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(running_resp.status(), StatusCode::OK);
+        let running_json: serde_json::Value = running_resp.json().await.unwrap();
+        assert_eq!(running_json["status"], "ok");
+        assert_eq!(running_json["count"], 1);
+        let job = &running_json["jobs"][0];
+        assert_eq!(job["job_id"], "agent-issue-delivery-abc123");
+        assert_eq!(job["pod_name"], "agent-issue-delivery-abc123-xyz");
+        assert_eq!(job["issue"]["repo"], "JZacharie/Amaraki");
+        assert_eq!(job["issue"]["number"], 30);
+        assert!(job["elapsed_secs"].is_u64());
+        assert!(job["pod_metrics"].is_null());
+        assert!(job["token_usage"]["available"].is_boolean());
+        assert_eq!(job["token_usage"]["source"], "openobserve");
+
+        // 3. GET /api/jobs/:id/logs redacts secrets
+        let logs_resp = client
+            .get(format!("{}/api/jobs/job-finished-1/logs?tail=250", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logs_resp.status(), StatusCode::OK);
+        let logs_json: serde_json::Value = logs_resp.json().await.unwrap();
+        assert_eq!(logs_json["status"], "ok");
+        assert_eq!(logs_json["tail"], 250);
+        let logs_str = logs_json["logs"].as_str().unwrap();
+        assert!(!logs_str.contains("ghp_superSecret123456789"));
+        assert!(logs_str.contains("[REDACTED]"));
+
+        // 4. Invalid job_id -> 400
+        let bad_logs_resp = client
+            .get(format!("{}/api/jobs/bad$id/logs", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_logs_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Unknown job_id -> 404
+        let missing_logs_resp = client
+            .get(format!("{}/api/jobs/nonexistent-job/logs", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_logs_resp.status(), StatusCode::NOT_FOUND);
     }
 }

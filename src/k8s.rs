@@ -419,6 +419,61 @@ pub async fn spawn_agent_job_with_context(
     metrics: &MetricsStore,
     aidlc_state_md: Option<&str>,
 ) -> Result<String, kube::Error> {
+    spawn_agent_job_internal(
+        client,
+        ns,
+        agent_runner_image,
+        agent_name,
+        prompt,
+        channel,
+        thread_ts,
+        metrics,
+        aidlc_state_md,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_agent_job_with_issue(
+    client: &kube::Client,
+    ns: &str,
+    agent_runner_image: &str,
+    agent_name: &str,
+    prompt: &str,
+    channel: &str,
+    thread_ts: &str,
+    metrics: &MetricsStore,
+    issue_context: Option<&crate::metrics::IssueContext>,
+) -> Result<String, kube::Error> {
+    spawn_agent_job_internal(
+        client,
+        ns,
+        agent_runner_image,
+        agent_name,
+        prompt,
+        channel,
+        thread_ts,
+        metrics,
+        None,
+        issue_context,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_agent_job_internal(
+    client: &kube::Client,
+    ns: &str,
+    agent_runner_image: &str,
+    agent_name: &str,
+    prompt: &str,
+    channel: &str,
+    thread_ts: &str,
+    metrics: &MetricsStore,
+    aidlc_state_md: Option<&str>,
+    issue_context: Option<&crate::metrics::IssueContext>,
+) -> Result<String, kube::Error> {
     let jobs: Api<Job> = Api::namespaced(client.clone(), ns);
     let short_uuid = &uuid::Uuid::new_v4().to_string()[..8];
     let safe_agent_name = agent_name.to_lowercase().replace('_', "-");
@@ -781,6 +836,31 @@ pub async fn spawn_agent_job_with_context(
         }
     }
 
+    let effective_issue = issue_context
+        .cloned()
+        .or_else(|| crate::metrics::extract_issue_context(None, prompt));
+    let mut job_annotations = serde_json::Map::new();
+    if let Some(ref issue) = effective_issue {
+        if let Some(ref repo) = issue.repo {
+            job_annotations.insert("amaraki.io/issue-repo".to_string(), json!(repo));
+        }
+        if let Some(num) = issue.number {
+            job_annotations.insert(
+                "amaraki.io/issue-number".to_string(),
+                json!(num.to_string()),
+            );
+        }
+        if let Some(ref url) = issue.url {
+            job_annotations.insert("amaraki.io/issue-url".to_string(), json!(url));
+        }
+        if let Some(ref title) = issue.title {
+            job_annotations.insert("amaraki.io/issue-title".to_string(), json!(title));
+        }
+        if let Some(ref source) = issue.source {
+            job_annotations.insert("amaraki.io/source".to_string(), json!(source));
+        }
+    }
+
     let job_manifest: Job = serde_json::from_value(json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -790,7 +870,8 @@ pub async fn spawn_agent_job_with_context(
             "labels": {
                 "app.kubernetes.io/managed-by": "amaraki",
                 "agent-name": safe_agent_name
-            }
+            },
+            "annotations": job_annotations
         },
         "spec": {
             "activeDeadlineSeconds": active_deadline_seconds,
@@ -1495,8 +1576,60 @@ exit $EXIT_CODE
     metrics
         .record_agent_spawn(&job_id, agent_name, &model, channel, prompt)
         .await;
+    if effective_issue.is_some() {
+        metrics
+            .set_execution_context(&job_id, effective_issue, None)
+            .await;
+    }
 
     Ok(job_id)
+}
+
+pub fn extract_job_issue_context(job: &Job, prompt: &str) -> Option<crate::metrics::IssueContext> {
+    let mut ctx = crate::metrics::IssueContext::default();
+    if let Some(annotations) = &job.metadata.annotations {
+        if let Some(repo) = annotations
+            .get("amaraki.io/issue-repo")
+            .filter(|s| !s.is_empty())
+        {
+            ctx.repo = Some(repo.clone());
+        }
+        if let Some(num) = annotations
+            .get("amaraki.io/issue-number")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            ctx.number = Some(num);
+        }
+        if let Some(url) = annotations
+            .get("amaraki.io/issue-url")
+            .filter(|s| !s.is_empty())
+        {
+            ctx.url = Some(url.clone());
+        }
+        if let Some(title) = annotations
+            .get("amaraki.io/issue-title")
+            .filter(|s| !s.is_empty())
+        {
+            ctx.title = Some(title.clone());
+        }
+        if let Some(source) = annotations
+            .get("amaraki.io/source")
+            .filter(|s| !s.is_empty())
+        {
+            ctx.source = Some(source.clone());
+        }
+    }
+
+    if ctx.is_empty() {
+        crate::metrics::extract_issue_context(None, prompt)
+    } else {
+        if ctx.url.is_none() {
+            if let (Some(repo), Some(num)) = (&ctx.repo, ctx.number) {
+                ctx.url = Some(format!("https://github.com/{}/issues/{}", repo, num));
+            }
+        }
+        Some(ctx)
+    }
 }
 
 fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
@@ -1617,6 +1750,7 @@ pub async fn sync_jobs(
 
                     let agent_for_cb = agent_name.clone();
                     let summary_for_cb = analysis.summary_note.clone();
+                    let issue = extract_job_issue_context(&job, &prompt);
                     metrics
                         .upsert_k8s_execution(crate::metrics::ExecutionRecord {
                             id: name.clone(),
@@ -1636,6 +1770,8 @@ pub async fn sync_jobs(
                             is_real_success: Some(analysis.is_real_success),
                             summary_note: Some(analysis.summary_note),
                             report_output: Some(report_output),
+                            issue,
+                            pod_name: None,
                         })
                         .await;
                     metrics
@@ -2070,26 +2206,402 @@ pub fn format_agent_output(raw_logs: &str) -> String {
     }
 }
 
-pub async fn get_job_pod_logs(
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct PodMemoryMetrics {
+    pub memory_bytes: u64,
+    pub memory_mib: f64,
+    pub memory_limit_bytes: Option<u64>,
+    pub memory_limit_mib: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveK8sJob {
+    pub job_id: String,
+    pub pod_name: Option<String>,
+    pub agent_name: String,
+    pub model: String,
+    pub channel: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub issue: Option<crate::metrics::IssueContext>,
+    pub memory_limit_bytes: Option<u64>,
+}
+
+pub fn select_pod_log_container(pod: &Pod) -> Option<String> {
+    let preferred = ["opencode-agent", "antigravity"];
+
+    if let Some(statuses) = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+    {
+        for name in preferred {
+            if statuses.iter().any(|cs| {
+                cs.name == name
+                    && cs
+                        .state
+                        .as_ref()
+                        .and_then(|st| st.running.as_ref())
+                        .is_some()
+            }) {
+                return Some(name.to_string());
+            }
+        }
+    }
+
+    if let Some(containers) = pod.spec.as_ref().map(|s| &s.containers) {
+        for name in preferred {
+            if containers.iter().any(|c| c.name == name) {
+                return Some(name.to_string());
+            }
+        }
+        return containers.first().map(|c| c.name.clone());
+    }
+
+    None
+}
+
+pub async fn get_job_pod_logs_with_options(
     client: &kube::Client,
     ns: &str,
     job_name: &str,
-) -> Result<String, kube::Error> {
+    tail_lines: i64,
+) -> Result<(Option<String>, Option<String>, String), kube::Error> {
     let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
     let lp = ListParams::default().labels(&format!("job-name={}", job_name));
     let pod_list = pods.list(&lp).await?;
 
     if let Some(pod) = pod_list.items.into_iter().next() {
+        let container = select_pod_log_container(&pod);
         if let Some(pod_name) = pod.metadata.name {
             let log_params = LogParams {
-                container: Some("opencode-agent".to_string()),
-                tail_lines: Some(250),
+                container: container.clone(),
+                tail_lines: Some(tail_lines.clamp(1, 5000)),
                 ..Default::default()
             };
-            return pods.logs(&pod_name, &log_params).await;
+            let logs = pods.logs(&pod_name, &log_params).await?;
+            return Ok((Some(pod_name), container, logs));
         }
     }
-    Ok(String::new())
+    Ok((None, None, String::new()))
+}
+
+pub async fn get_job_pod_logs(
+    client: &kube::Client,
+    ns: &str,
+    job_name: &str,
+) -> Result<String, kube::Error> {
+    let (_, _, logs) = get_job_pod_logs_with_options(client, ns, job_name, 250).await?;
+    Ok(logs)
+}
+
+/// Parse une quantité mémoire Kubernetes (ex: "256Mi", "1Gi", "1024Ki", "512000000") en octets.
+pub fn parse_k8s_memory_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let suffixes: &[(&str, f64)] = &[
+        ("Ki", 1024.0),
+        ("Mi", 1024.0 * 1024.0),
+        ("Gi", 1024.0 * 1024.0 * 1024.0),
+        ("Ti", 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("K", 1_000.0),
+        ("M", 1_000_000.0),
+        ("G", 1_000_000_000.0),
+        ("T", 1_000_000_000_000.0),
+        ("m", 0.001),
+    ];
+
+    for (suffix, mult) in suffixes {
+        if let Some(num_str) = s.strip_suffix(suffix) {
+            let val: f64 = num_str.trim().parse().ok()?;
+            if val < 0.0 {
+                return None;
+            }
+            return Some((val * mult).round() as u64);
+        }
+    }
+
+    s.parse::<u64>().ok()
+}
+
+fn bytes_to_mib(bytes: u64) -> f64 {
+    ((bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0
+}
+
+fn pod_memory_limit_bytes(pod: &Pod) -> Option<u64> {
+    let containers = &pod.spec.as_ref()?.containers;
+    let mut total = 0u64;
+    let mut any_limit = false;
+    for c in containers {
+        if let Some(qty) = c
+            .resources
+            .as_ref()
+            .and_then(|r| r.limits.as_ref())
+            .and_then(|l| l.get("memory"))
+        {
+            if let Some(bytes) = parse_k8s_memory_bytes(&qty.0) {
+                total = total.saturating_add(bytes);
+                any_limit = true;
+            }
+        }
+    }
+    if any_limit {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+pub async fn list_active_amaraki_jobs(
+    client: &kube::Client,
+    ns: &str,
+) -> Result<Vec<ActiveK8sJob>, kube::Error> {
+    let jobs_api: Api<Job> = Api::namespaced(client.clone(), ns);
+    let pods_api: Api<Pod> = Api::namespaced(client.clone(), ns);
+    let lp = ListParams::default().labels("app.kubernetes.io/managed-by=amaraki");
+
+    let job_list = jobs_api.list(&lp).await?;
+    let pod_list = pods_api
+        .list(&lp)
+        .await
+        .unwrap_or_else(|_| kube::api::ObjectList {
+            types: Default::default(),
+            metadata: Default::default(),
+            items: vec![],
+        });
+
+    let mut pods_by_job: std::collections::HashMap<String, Pod> = std::collections::HashMap::new();
+    for pod in pod_list.items {
+        if let Some(job_name) = pod
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("job-name"))
+            .cloned()
+        {
+            pods_by_job.entry(job_name).or_insert(pod);
+        }
+    }
+
+    let mut active = Vec::new();
+    for job in job_list.items {
+        let is_finished = job
+            .status
+            .as_ref()
+            .map(|s| s.succeeded.unwrap_or(0) > 0 || s.failed.unwrap_or(0) > 0)
+            .unwrap_or(false);
+        if is_finished {
+            continue;
+        }
+
+        let Some(job_id) = job.metadata.name.clone() else {
+            continue;
+        };
+        let (agent_name, model, channel, prompt) = extract_job_metadata(&job);
+        let issue = extract_job_issue_context(&job, &prompt);
+        let started_at = job
+            .status
+            .as_ref()
+            .and_then(|s| s.start_time.as_ref().map(|t| t.0))
+            .or_else(|| job.metadata.creation_timestamp.as_ref().map(|t| t.0))
+            .unwrap_or_else(chrono::Utc::now);
+
+        let pod = pods_by_job.get(&job_id);
+        let pod_name = pod.and_then(|p| p.metadata.name.clone());
+        let memory_limit_bytes = pod.and_then(pod_memory_limit_bytes);
+
+        active.push(ActiveK8sJob {
+            job_id,
+            pod_name,
+            agent_name,
+            model,
+            channel,
+            started_at,
+            issue,
+            memory_limit_bytes,
+        });
+    }
+
+    Ok(active)
+}
+
+/// Interroge `metrics.k8s.io/v1beta1` (`PodMetrics`) dans le namespace.
+/// Retourne une map `pod_name -> memory_bytes`, ou une map vide si Metrics Server / RBAC indisponible.
+pub async fn fetch_pod_memory_metrics(
+    client: &kube::Client,
+    ns: &str,
+) -> std::collections::HashMap<String, u64> {
+    let ar = kube::api::ApiResource {
+        group: "metrics.k8s.io".to_string(),
+        version: "v1beta1".to_string(),
+        api_version: "metrics.k8s.io/v1beta1".to_string(),
+        kind: "PodMetrics".to_string(),
+        plural: "pods".to_string(),
+    };
+    let pm_api: Api<kube::core::DynamicObject> = Api::namespaced_with(client.clone(), ns, &ar);
+    let mut map = std::collections::HashMap::new();
+
+    let Ok(list) = pm_api.list(&ListParams::default()).await else {
+        return map;
+    };
+
+    for item in list.items {
+        let Some(pod_name) = item.metadata.name else {
+            continue;
+        };
+        let mut total_bytes = 0u64;
+        let mut has_usage = false;
+        if let Some(containers) = item.data.get("containers").and_then(|c| c.as_array()) {
+            for container in containers {
+                if let Some(mem_str) = container
+                    .get("usage")
+                    .and_then(|u| u.get("memory"))
+                    .and_then(|m| m.as_str())
+                {
+                    if let Some(bytes) = parse_k8s_memory_bytes(mem_str) {
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        has_usage = true;
+                    }
+                }
+            }
+        }
+        if has_usage {
+            map.insert(pod_name, total_bytes);
+        }
+    }
+
+    map
+}
+
+pub fn build_pod_memory_metrics(
+    usage_bytes: Option<u64>,
+    limit_bytes: Option<u64>,
+) -> Option<PodMemoryMetrics> {
+    let bytes = usage_bytes?;
+    Some(PodMemoryMetrics {
+        memory_bytes: bytes,
+        memory_mib: bytes_to_mib(bytes),
+        memory_limit_bytes: limit_bytes,
+        memory_limit_mib: limit_bytes.map(bytes_to_mib),
+    })
+}
+
+/// Masque les tokens, clés API et credentials dans les logs retournés par `/api/jobs/:id/logs`.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        let _ = idx;
+        out.push_str(&redact_line_secrets(line));
+    }
+    out
+}
+
+fn redact_line_secrets(line: &str) -> String {
+    let mut res = line.to_string();
+
+    // 1. URLs with x-access-token:<secret>@ or user:<secret>@
+    for prefix in ["x-access-token:", "oauth2:"] {
+        while let Some(pos) = res.find(prefix) {
+            let after = &res[pos + prefix.len()..];
+            if let Some(at_rel) = after.find('@') {
+                if at_rel > 0 && after[..at_rel] != *"[REDACTED]" {
+                    let end = pos + prefix.len() + at_rel;
+                    res.replace_range(pos + prefix.len()..end, "[REDACTED]");
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    // 2. Known token prefixes
+    let token_prefixes = [
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "sk-ant-",
+        "AIza",
+    ];
+    for pfx in token_prefixes {
+        let mut search_from = 0;
+        while let Some(rel) = res[search_from..].find(pfx) {
+            let start = search_from + rel;
+            let after = &res[start + pfx.len()..];
+            let token_len = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            if token_len >= 8 {
+                let end = start + pfx.len() + token_len;
+                res.replace_range(start..end, "[REDACTED]");
+                search_from = start + "[REDACTED]".len();
+            } else {
+                search_from = start + pfx.len();
+            }
+        }
+    }
+
+    // 3. Authorization headers: Bearer <token> / Basic <token>
+    for scheme in ["Bearer ", "Basic "] {
+        let mut search_from = 0;
+        while let Some(rel) = res[search_from..].find(scheme) {
+            let start = search_from + rel + scheme.len();
+            let after = &res[start..];
+            let val_len = after
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            if val_len >= 6 && !after.starts_with("[REDACTED]") {
+                let end = start + val_len;
+                res.replace_range(start..end, "[REDACTED]");
+                search_from = start + "[REDACTED]".len();
+            } else {
+                search_from = start;
+            }
+        }
+    }
+
+    // 4. Sensitive ENV=VALUE assignments
+    let sensitive_keys = [
+        "GITHUB_TOKEN=",
+        "GIT_TOKEN=",
+        "SLACK_BOT_TOKEN=",
+        "SLACK_SIGNING_SECRET=",
+        "AMARAKI_API_KEY=",
+        "OPENOBSERVE_AUTH_HEADER=",
+        "OPENOBSERVE_AUTH=",
+        "ANTHROPIC_API_KEY=",
+        "OPENAI_API_KEY=",
+        "GEMINI_API_KEY=",
+        "GRADIUM_API_KEY=",
+    ];
+    for key in sensitive_keys {
+        if let Some(pos) = res.find(key) {
+            let start = pos + key.len();
+            let after = &res[start..];
+            let val_len = after
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            if val_len > 0 && !after.starts_with("[REDACTED") {
+                res.replace_range(start..start + val_len, "[REDACTED]");
+            }
+        }
+    }
+
+    res
 }
 
 async fn notify_iris_report(
@@ -3041,5 +3553,92 @@ Erreur réseau lors de l'appel MCP.\n\
             data.get("aidlc-state.md").map(String::as_str),
             Some(state_md)
         );
+    }
+
+    #[test]
+    fn test_parse_k8s_memory_bytes() {
+        assert_eq!(parse_k8s_memory_bytes("256Mi"), Some(256 * 1024 * 1024));
+        assert_eq!(parse_k8s_memory_bytes("2Gi"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_k8s_memory_bytes("1024Ki"), Some(1024 * 1024));
+        assert_eq!(parse_k8s_memory_bytes("500M"), Some(500_000_000));
+        assert_eq!(parse_k8s_memory_bytes("1048576"), Some(1_048_576));
+        assert_eq!(parse_k8s_memory_bytes(""), None);
+    }
+
+    #[test]
+    fn test_select_pod_log_container_multi_container() {
+        let pod_opencode: Pod = serde_json::from_value(json!({
+            "spec": { "containers": [{ "name": "sidecar" }, { "name": "opencode-agent" }] }
+        }))
+        .unwrap();
+        assert_eq!(
+            select_pod_log_container(&pod_opencode).as_deref(),
+            Some("opencode-agent")
+        );
+
+        let pod_agy: Pod = serde_json::from_value(json!({
+            "spec": { "containers": [{ "name": "init" }, { "name": "antigravity" }] }
+        }))
+        .unwrap();
+        assert_eq!(
+            select_pod_log_container(&pod_agy).as_deref(),
+            Some("antigravity")
+        );
+
+        let pod_fallback: Pod = serde_json::from_value(json!({
+            "spec": { "containers": [{ "name": "runner" }] }
+        }))
+        .unwrap();
+        assert_eq!(
+            select_pod_log_container(&pod_fallback).as_deref(),
+            Some("runner")
+        );
+    }
+
+    #[test]
+    fn test_extract_job_issue_context_from_annotations_and_prompt() {
+        let job_with_ann: Job = serde_json::from_value(json!({
+            "metadata": {
+                "name": "job-1",
+                "annotations": {
+                    "amaraki.io/issue-repo": "JZacharie/Amaraki",
+                    "amaraki.io/issue-number": "30",
+                    "amaraki.io/source": "jira-pr-validator"
+                }
+            }
+        }))
+        .unwrap();
+        let ctx = extract_job_issue_context(&job_with_ann, "prompt sans ref").unwrap();
+        assert_eq!(ctx.repo.as_deref(), Some("JZacharie/Amaraki"));
+        assert_eq!(ctx.number, Some(30));
+        assert_eq!(
+            ctx.url.as_deref(),
+            Some("https://github.com/JZacharie/Amaraki/issues/30")
+        );
+        assert_eq!(ctx.source.as_deref(), Some("jira-pr-validator"));
+
+        let job_no_ann: Job = serde_json::from_value(json!({
+            "metadata": { "name": "job-2" }
+        }))
+        .unwrap();
+        let ctx2 = extract_job_issue_context(&job_no_ann, "Fix JZacharie/jo3#99").unwrap();
+        assert_eq!(ctx2.repo.as_deref(), Some("JZacharie/jo3"));
+        assert_eq!(ctx2.number, Some(99));
+    }
+
+    #[test]
+    fn test_redact_secrets_masks_tokens_and_headers() {
+        let raw = "Cloning https://x-access-token:ghs_SecretToken123456@github.com/JZacharie/Amaraki.git\n\
+                   Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\n\
+                   GITHUB_TOKEN=ghp_abcDEF1234567890\n\
+                   SLACK_BOT_TOKEN=xoxb-1234567890-abcdef\n\
+                   Normal log line: tests passed (69/69)\n";
+        let redacted = redact_secrets(raw);
+        assert!(!redacted.contains("ghs_SecretToken123456"));
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+        assert!(!redacted.contains("ghp_abcDEF1234567890"));
+        assert!(!redacted.contains("xoxb-1234567890-abcdef"));
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(redacted.contains("Normal log line: tests passed (69/69)"));
     }
 }
