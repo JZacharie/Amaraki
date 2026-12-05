@@ -20,6 +20,7 @@ mod k8s;
 mod metrics;
 mod mnemosyne;
 mod openobserve;
+mod orchestrator;
 mod otel;
 mod quota;
 mod routes;
@@ -159,6 +160,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gatekeeper = Arc::new(GatekeeperStore::new());
     let gradium_tts = Arc::new(GradiumTts::new());
     let quota_client = Arc::new(quota::AntigravityQuotaClient::from_env());
+    let orchestrator_service = Arc::new(orchestrator::OrchestratorService::from_env(
+        quota_client.clone(),
+    ));
     let agent_registry = Arc::new(routes::agents::AgentRegistry::new());
     let mnemosyne_client = Arc::new(mnemosyne::MnemosyneClient::new());
     let workflow_store = Arc::new(WorkflowStore::new(Some(mnemosyne_client.clone())));
@@ -187,7 +191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let trigger_state = Arc::new(routes::trigger::TriggerState::new(
+    let mut trigger_state_inner = routes::trigger::TriggerState::new(
         k8s_client.clone(),
         namespace.clone(),
         agent_runner_image.clone(),
@@ -195,7 +199,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         slack_notifier.clone(),
         gradium_tts.clone(),
         mnemosyne_client.clone(),
-    ));
+    );
+    trigger_state_inner.orchestrator = Some(orchestrator_service.clone());
+    let trigger_state = Arc::new(trigger_state_inner);
+
+    let orchestrator_api_state = Arc::new(routes::orchestrator::OrchestratorApiState {
+        orchestrator: orchestrator_service.clone(),
+        k8s_client: k8s_client.clone(),
+        namespace: namespace.clone(),
+        agent_runner_image: agent_runner_image.clone(),
+        metrics: metrics.clone(),
+        slack_notifier: slack_notifier.clone(),
+        gradium_tts: gradium_tts.clone(),
+        mnemosyne: mnemosyne_client.clone(),
+        sim_completion_delay: std::time::Duration::from_secs(2),
+    });
 
     let workflow_api_state = Arc::new(routes::workflows::WorkflowApiState {
         store: workflow_store.clone(),
@@ -306,6 +324,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
+    // 1e. Routes de l'orchestrateur continu (/api/orchestrator/* protégées par authentification)
+    let auth_orch_clone = auth.clone();
+    let orchestrator_routes = routes::orchestrator::router(orchestrator_api_state).route_layer(
+        middleware::from_fn(move |req, next| {
+            let auth = auth_orch_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }),
+    );
+
     // 2. Routes publiques & endpoints d'ingestion/métriques
     let public_routes = Router::new()
         .route("/health", get(|| async { "OK - Amaraki active" }))
@@ -345,6 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(agent_registry_routes)
         .merge(trigger_routes)
         .merge(workflow_routes)
+        .merge(orchestrator_routes)
         .layer(middleware::from_fn(move |req, next| {
             let auth = auth_log_clone.clone();
             auth::access_log_middleware(auth, req, next)
