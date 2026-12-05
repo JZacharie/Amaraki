@@ -408,6 +408,21 @@ pub async fn spawn_agent_job(
 }
 
 #[allow(clippy::too_many_arguments)]
+const ENV_AUDIT_SCRIPT: &str = r#"
+python3 -c '
+import os, re
+pattern = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|COOKIE|MCP_CONFIG|OPENCODE_CONFIG|CREDENTIAL)", re.IGNORECASE)
+for k in sorted(os.environ.keys()):
+    if pattern.search(k):
+        print(f"  - {k}=[REDACTED/MASKED]")
+    else:
+        v = os.environ[k].replace("\r", "\\r").replace("\n", "\\n")
+        if len(v) > 120:
+            v = v[:117] + "..."
+        print(f"  - {k}=\"{v}\"")
+'
+"#;
+
 pub async fn spawn_agent_job_with_context(
     client: &kube::Client,
     ns: &str,
@@ -826,20 +841,7 @@ echo "[$TS_START] [AGENT_META] name=\"${AGENT_NAME:-unknown}\" | model=\"${AGENT
 echo "[$TS_START] [INPUT_PROMPT] \"${USER_PROMPT}\""
 echo "[$TS_START] [SLACK_CONTEXT] channel=\"${SLACK_CHANNEL:-none}\" | thread_ts=\"${SLACK_THREAD_TS:-none}\""
 echo "[$TS_START] [ENV_AUDIT] Variables d'environnement déclarées (secrets masqués) :"
-env | cut -d= -f1 | sort | while read -r var_name; do
-  case "$var_name" in
-    *PASSWORD*|*TOKEN*|*SECRET*|*KEY*|*AUTH*|*COOKIE*)
-      echo "  - $var_name=[REDACTED/MASKED]"
-      ;;
-    *)
-      eval "val=\$$var_name"
-      if [ ${#val} -gt 120 ]; then
-        val="$(echo "$val" | head -c 117)..."
-      fi
-      echo "  - $var_name=\"$val\""
-      ;;
-  esac
-done
+__ENV_AUDIT__
 echo "================================================================================"
 
 mkdir -p ~/.config/opencode
@@ -1467,7 +1469,7 @@ echo "[$TS_END] [AGENT_COMPLETED] 🏁 Fin d'exécution de l'agent"
 echo "[$TS_END] [PERF] Durée totale : ${DURATION}s | Code de sortie : ${EXIT_CODE}"
 echo "================================================================================"
 exit $EXIT_CODE
-"#.trim()
+"#.trim().replace("__ENV_AUDIT__", ENV_AUDIT_SCRIPT.trim())
                         ],
                         "securityContext": {
                             "runAsNonRoot": true,
@@ -3041,5 +3043,115 @@ Erreur réseau lors de l'appel MCP.\n\
             data.get("aidlc-state.md").map(String::as_str),
             Some(state_md)
         );
+    }
+
+    #[test]
+    fn test_env_audit_script_handles_multiline_and_redacts_secrets() {
+        let long_val = "x".repeat(150);
+        let multiline_prompt = "Traite l'issue #26\n\n[Contexte: {\"issue_number\":26}]";
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(ENV_AUDIT_SCRIPT)
+            .env_clear()
+            .env("AGENT_CONFIG_PATH", "/etc/agent/config.json")
+            .env("AGENT_ENGINE", "opencode")
+            .env("USER_PROMPT", multiline_prompt)
+            .env("LONG_VAR", &long_val)
+            .env("SLACK_BOT_TOKEN", "xoxb-secret-token")
+            .env("OPENAI_API_KEY", "sk-secret-key")
+            .env("DB_SECRET", "s3cr3t")
+            .env("ADMIN_PASSWORD", "hunter2")
+            .env("GIT_PASS", "pass123")
+            .env("OPENOBSERVE_AUTH", "Basic secret")
+            .env("SESSION_COOKIE", "cookie-val")
+            .env(
+                "AGY_MCP_CONFIG_CONTENT",
+                r#"{"headers":{"Authorization":"Bearer agy-secret"}}"#,
+            )
+            .env(
+                "OPENCODE_CONFIG_CONTENT",
+                r#"{"headers":{"Authorization":"Bearer oc-secret"}}"#,
+            )
+            .env("AWS_CREDENTIAL_FILE", "/tmp/creds")
+            .output()
+            .expect("failed to execute ENV_AUDIT_SCRIPT");
+
+        assert!(
+            output.status.success(),
+            "ENV_AUDIT_SCRIPT failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // Must display actual values for non-sensitive variables
+        assert!(
+            stdout.contains("  - AGENT_CONFIG_PATH=\"/etc/agent/config.json\"\n"),
+            "missing or corrupted AGENT_CONFIG_PATH in:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("  - AGENT_ENGINE=\"opencode\"\n"),
+            "missing or corrupted AGENT_ENGINE in:\n{stdout}"
+        );
+
+        // Must escape newlines in multiline variables and not produce bogus keys
+        assert!(
+            stdout.contains(
+                "  - USER_PROMPT=\"Traite l'issue #26\\n\\n[Contexte: {\\\"issue_number\\\":26}]\"\n"
+            ) || stdout.contains(
+                "  - USER_PROMPT=\"Traite l'issue #26\\n\\n[Contexte: {\"issue_number\":26}]\"\n"
+            ),
+            "multiline USER_PROMPT not properly escaped in:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("  - =\"\""),
+            "bogus empty key found in:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("  - [Contexte:"),
+            "bogus multiline key found in:\n{stdout}"
+        );
+
+        // Must truncate values longer than 120 chars
+        let expected_truncated = format!("  - LONG_VAR=\"{}...\"\n", "x".repeat(117));
+        assert!(
+            stdout.contains(&expected_truncated),
+            "LONG_VAR not truncated to 120 chars in:\n{stdout}"
+        );
+
+        // Must redact all sensitive variables and never leak their values
+        for sensitive_var in [
+            "SLACK_BOT_TOKEN",
+            "OPENAI_API_KEY",
+            "DB_SECRET",
+            "ADMIN_PASSWORD",
+            "GIT_PASS",
+            "OPENOBSERVE_AUTH",
+            "SESSION_COOKIE",
+            "AGY_MCP_CONFIG_CONTENT",
+            "OPENCODE_CONFIG_CONTENT",
+            "AWS_CREDENTIAL_FILE",
+        ] {
+            assert!(
+                stdout.contains(&format!("  - {sensitive_var}=[REDACTED/MASKED]\n")),
+                "{sensitive_var} was not redacted in:\n{stdout}"
+            );
+        }
+        for leaked in [
+            "xoxb-secret-token",
+            "sk-secret-key",
+            "s3cr3t",
+            "hunter2",
+            "pass123",
+            "Basic secret",
+            "cookie-val",
+            "agy-secret",
+            "oc-secret",
+            "/tmp/creds",
+        ] {
+            assert!(
+                !stdout.contains(leaked),
+                "sensitive value {leaked} leaked in:\n{stdout}"
+            );
+        }
     }
 }
