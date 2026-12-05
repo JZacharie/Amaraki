@@ -781,6 +781,16 @@ pub async fn spawn_agent_job_with_context(
         }
     }
 
+    // Inject traceparent & prompt_hash for end-to-end AI-DLC audit correlation
+    let traceparent = crate::mnemosyne::current_or_new_traceparent();
+    let prompt_hash = crate::mnemosyne::compute_prompt_hash(prompt);
+    if !env_list
+        .iter()
+        .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("TRACEPARENT"))
+    {
+        env_list.push(json!({ "name": "TRACEPARENT", "value": traceparent }));
+    }
+
     let job_manifest: Job = serde_json::from_value(json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -790,6 +800,10 @@ pub async fn spawn_agent_job_with_context(
             "labels": {
                 "app.kubernetes.io/managed-by": "amaraki",
                 "agent-name": safe_agent_name
+            },
+            "annotations": {
+                "amaraki.section9/traceparent": traceparent,
+                "amaraki.section9/prompt-hash": prompt_hash
             }
         },
         "spec": {
@@ -1499,7 +1513,16 @@ exit $EXIT_CODE
     Ok(job_id)
 }
 
-fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
+struct ExtractedJobMetadata {
+    agent_name: String,
+    model: String,
+    channel: String,
+    prompt: String,
+    traceparent: Option<String>,
+    prompt_hash: Option<String>,
+}
+
+fn extract_job_metadata(job: &Job) -> ExtractedJobMetadata {
     let mut agent_name = job
         .metadata
         .labels
@@ -1510,6 +1533,18 @@ fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
     let mut model = "unknown".to_string();
     let mut channel = "#ai".to_string();
     let mut prompt = String::new();
+    let mut traceparent = job
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("amaraki.section9/traceparent"))
+        .cloned();
+    let prompt_hash = job
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("amaraki.section9/prompt-hash"))
+        .cloned();
 
     if let Some(container) = job
         .spec
@@ -1525,6 +1560,9 @@ fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
                         "AGENT_MODEL" if !val.is_empty() => model = val.to_string(),
                         "SLACK_CHANNEL" if !val.is_empty() => channel = val.to_string(),
                         "USER_PROMPT" => prompt = val.to_string(),
+                        "TRACEPARENT" if !val.is_empty() && traceparent.is_none() => {
+                            traceparent = Some(val.to_string())
+                        }
                         _ => {}
                     }
                 }
@@ -1532,7 +1570,14 @@ fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
         }
     }
 
-    (agent_name, model, channel, prompt)
+    ExtractedJobMetadata {
+        agent_name,
+        model,
+        channel,
+        prompt,
+        traceparent,
+        prompt_hash,
+    }
 }
 
 pub async fn sync_jobs(
@@ -1587,7 +1632,15 @@ pub async fn sync_jobs(
                 };
 
                 if !metrics.has_execution_report(&name).await {
-                    let (agent_name, model, channel, prompt) = extract_job_metadata(&job);
+                    let meta = extract_job_metadata(&job);
+                    let agent_name = meta.agent_name;
+                    let model = meta.model;
+                    let channel = meta.channel;
+                    let prompt = meta.prompt;
+                    let traceparent = meta.traceparent;
+                    let prompt_hash = meta
+                        .prompt_hash
+                        .or_else(|| Some(crate::mnemosyne::compute_prompt_hash(&prompt)));
                     let raw_logs = get_job_pod_logs(client, ns, &name)
                         .await
                         .unwrap_or_default();
@@ -1636,6 +1689,11 @@ pub async fn sync_jobs(
                             is_real_success: Some(analysis.is_real_success),
                             summary_note: Some(analysis.summary_note),
                             report_output: Some(report_output),
+                            traceparent,
+                            workflow_id: None,
+                            unit_id: None,
+                            phase: Some("operations".to_string()),
+                            prompt_hash,
                         })
                         .await;
                     metrics
@@ -1651,7 +1709,7 @@ pub async fn sync_jobs(
                     metrics
                         .record_agent_completion(&name, k8s_succeeded, duration)
                         .await;
-                    let (agent_name, _, _, _) = extract_job_metadata(&job);
+                    let agent_name = extract_job_metadata(&job).agent_name;
                     metrics
                         .dispatch_job_callback(
                             &name,

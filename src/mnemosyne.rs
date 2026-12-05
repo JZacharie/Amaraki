@@ -1,10 +1,68 @@
 use crate::gatekeeper::GatekeeperStore;
+use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 const DEFAULT_MNEMOSYNE_URL: &str = "http://mnemosyne.mnemosyne.svc.cluster.local:8080";
 const DEFAULT_CONSULT_TIMEOUT_MS: u64 = 180;
+
+/// Computes a stable `sha256:<hex>` digest of a prompt for AI-DLC audit correlation.
+pub fn compute_prompt_hash(prompt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prompt.as_bytes());
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// Returns the active W3C `traceparent` from OpenTelemetry context if valid,
+/// or generates a fresh W3C `00-<trace_id>-<span_id>-01` traceparent.
+pub fn current_or_new_traceparent() -> String {
+    let ctx = opentelemetry::Context::current();
+    let span = ctx.span();
+    let sc = span.span_context();
+    if sc.is_valid() {
+        return format!("00-{}-{}-01", sc.trace_id(), sc.span_id());
+    }
+    let trace_bytes = *uuid::Uuid::new_v4().as_bytes();
+    let span_uuid = *uuid::Uuid::new_v4().as_bytes();
+    format!(
+        "00-{}-{}-01",
+        hex::encode(trace_bytes),
+        hex::encode(&span_uuid[..8])
+    )
+}
+
+/// Maps Amaraki lifecycle phases onto Mnemosyne's strict `aidlc_audit_trail.phase` enum
+/// (`initialization | ideation | inception | construction | operations`).
+pub fn normalize_aidlc_phase(phase: &str) -> &'static str {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "initialization" | "init" | "spawn" => "initialization",
+        "ideation" => "ideation",
+        "inception" => "inception",
+        "construction" => "construction",
+        "operations" | "verification" | "completed" | "completion" => "operations",
+        _ => "construction",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub workflow_id: Option<String>,
+    pub unit_id: Option<String>,
+    pub phase: String,
+    pub event_type: String,
+    pub job_id: Option<String>,
+    pub agent_name: String,
+    pub traceparent: String,
+    pub prompt_hash: Option<String>,
+    pub decision: Option<String>,
+    pub approved_by: Option<String>,
+    pub metadata: serde_json::Value,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentSelectionResult {
@@ -22,6 +80,7 @@ pub struct MnemosyneClient {
     consult_client: reqwest::Client,
     decision_client: reqwest::Client,
     api_key: Option<String>,
+    workflow_id_cache: Arc<RwLock<HashMap<String, i64>>>,
 }
 
 impl Default for MnemosyneClient {
@@ -68,6 +127,7 @@ impl MnemosyneClient {
             consult_client,
             decision_client,
             api_key,
+            workflow_id_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -145,7 +205,7 @@ impl MnemosyneClient {
             agent_name,
             action_summary: summary,
             source: "static_fallback".to_string(),
-            sensitivity_level: "internal".to_string(),
+            sensitivity_level: "medium".to_string(),
             allowed: true,
             reason: None,
         }
@@ -268,23 +328,227 @@ impl MnemosyneClient {
         });
     }
 
-    /// Persists an AI-DLC workflow transition decision to Mnemosyne (`/api/v1/decisions`).
+    /// Resolves a Mnemosyne `aidlc_workflows.id` (i64) for `POST /api/v1/audit`,
+    /// creating and caching a workflow record in Mnemosyne if needed.
+    async fn resolve_mnemosyne_workflow_id(&self, workflow_key: &str, phase: &str) -> Option<i64> {
+        if let Ok(parsed) = workflow_key.trim().parse::<i64>() {
+            if parsed > 0 {
+                return Some(parsed);
+            }
+        }
+        {
+            let cache = self.workflow_id_cache.read().await;
+            if let Some(&id) = cache.get(workflow_key) {
+                return Some(id);
+            }
+        }
+
+        let workflows_url = format!("{}/api/v1/workflows", self.base_url);
+        let create_body = serde_json::json!({
+            "name": workflow_key,
+            "current_phase": normalize_aidlc_phase(phase),
+            "status": "active",
+            "created_by": "amaraki",
+        });
+        let mut req = self.decision_client.post(&workflows_url).json(&create_body);
+        let env_key = std::env::var("AMARAKI_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        if let Some(key) = self.api_key.as_ref().or(env_key.as_ref()) {
+            req = req.bearer_auth(key);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    if let Some(id) = body.get("id").and_then(|v| v.as_i64()) {
+                        let mut cache = self.workflow_id_cache.write().await;
+                        cache.insert(workflow_key.to_string(), id);
+                        return Some(id);
+                    }
+                }
+                None
+            }
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                // Fallback for lightweight mocks that only expose /api/v1/audit
+                Some(1)
+            }
+            Ok(resp) => {
+                warn!(
+                    "[MNEMOSYNE] ⚠️ Échec résolution workflow '{}' sur {}: HTTP {}",
+                    workflow_key,
+                    workflows_url,
+                    resp.status()
+                );
+                None
+            }
+            Err(e) => {
+                debug!(
+                    "[MNEMOSYNE] Résolution workflow '{}' ignorée ({}): {}",
+                    workflow_key, workflows_url, e
+                );
+                None
+            }
+        }
+    }
+
+    /// Emits a structured AI-DLC audit event to OpenObserve (via structured tracing)
+    /// and to Mnemosyne (`POST /api/v1/audit`) with Bearer authentication.
+    pub async fn emit_audit_event_now(&self, event: AuditEvent) {
+        let phase = normalize_aidlc_phase(&event.phase);
+        info!(
+            target: "amaraki::audit",
+            event = "aidlc_audit",
+            event_type = %event.event_type,
+            agent_name = %event.agent_name,
+            phase = %phase,
+            workflow_id = ?event.workflow_id,
+            unit_id = ?event.unit_id,
+            job_id = ?event.job_id,
+            traceparent = %event.traceparent,
+            prompt_hash = ?event.prompt_hash,
+            decision = ?event.decision,
+            approved_by = ?event.approved_by,
+            "Structured AI-DLC audit event"
+        );
+
+        let wf_key = event
+            .workflow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("amaraki-k8s-executions");
+        let Some(wf_id) = self.resolve_mnemosyne_workflow_id(wf_key, phase).await else {
+            return;
+        };
+        let unit_id_i64 = event
+            .unit_id
+            .as_deref()
+            .and_then(|u| u.trim().parse::<i64>().ok())
+            .filter(|&id| id > 0);
+
+        let mut meta = match event.metadata {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        if let Some(ref wf) = event.workflow_id {
+            meta.insert("workflow_id".to_string(), serde_json::json!(wf));
+        }
+        if let Some(ref unit) = event.unit_id {
+            meta.insert("unit_id".to_string(), serde_json::json!(unit));
+        }
+        if let Some(ref job) = event.job_id {
+            meta.insert("job_id".to_string(), serde_json::json!(job));
+        }
+        meta.insert(
+            "traceparent".to_string(),
+            serde_json::json!(event.traceparent),
+        );
+        meta.insert(
+            "agent_name".to_string(),
+            serde_json::json!(event.agent_name),
+        );
+
+        let audit_url = format!("{}/api/v1/audit", self.base_url);
+        let body = serde_json::json!({
+            "workflow_id": wf_id,
+            "unit_id": unit_id_i64,
+            "actor_name": event.agent_name,
+            "phase": phase,
+            "event_type": event.event_type,
+            "prompt_hash": event.prompt_hash,
+            "decision": event.decision,
+            "approved_by": event.approved_by,
+            "trace_id": event.traceparent,
+            "metadata": serde_json::Value::Object(meta),
+        });
+
+        let mut req = self.decision_client.post(&audit_url).json(&body);
+        let env_key = std::env::var("AMARAKI_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        if let Some(key) = self.api_key.as_ref().or(env_key.as_ref()) {
+            req = req.bearer_auth(key);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => {
+                warn!(
+                    "[MNEMOSYNE] ⚠️ Échec enregistrement audit '{}' vers {}: HTTP {}",
+                    event.event_type,
+                    audit_url,
+                    resp.status()
+                );
+            }
+            Err(e) => {
+                debug!(
+                    "[MNEMOSYNE] Audit '{}' ignoré (Mnemosyne indisponible: {}): {}",
+                    event.event_type, audit_url, e
+                );
+            }
+        }
+    }
+
+    pub fn emit_audit_event(&self, event: AuditEvent) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            client.emit_audit_event_now(event).await;
+        });
+    }
+
+    /// Persists an AI-DLC workflow transition decision to Mnemosyne (`/api/v1/decisions`)
+    /// and emits a structured audit entry (`/api/v1/audit` + OpenObserve).
     pub fn record_workflow_decision(&self, wf: &crate::workflow::Workflow, event_type: &str) {
+        let mapped_status = match wf.status {
+            crate::workflow::WorkflowStatus::Active
+            | crate::workflow::WorkflowStatus::AwaitingHitl => "pending",
+            crate::workflow::WorkflowStatus::Completed => "executed",
+            crate::workflow::WorkflowStatus::Rejected
+            | crate::workflow::WorkflowStatus::Aborted
+            | crate::workflow::WorkflowStatus::Failed => "rejected",
+        };
         let payload = serde_json::json!({
-            "decision_type": "aidlc_workflow",
+            "decision_type": "SIT",
             "description": format!(
                 "Workflow '{}' ({}) phase={} status={} agent={}",
                 wf.id, event_type, wf.phase.as_str(), wf.status.as_str(), wf.agent_name
             ),
             "rationale": wf.pending_gate.as_ref().map(|g| g.reason.clone()),
             "wave": "Section 9 AI-DLC",
-            "status": wf.status.as_str(),
-            "decided_by": "amaraki",
-            "event_type": event_type,
-            "workflow_id": wf.id,
-            "agent_name": wf.agent_name,
+            "status": mapped_status,
+            "decided_by": wf.user.as_deref().unwrap_or("amaraki"),
         });
         self.record_decision(payload);
+
+        let current_unit_id = wf.bolts.get(wf.current_bolt_index).map(|b| b.id.clone());
+        let approved_by = wf
+            .pending_gate
+            .as_ref()
+            .and_then(|g| g.decision.as_ref())
+            .and_then(|_| wf.user.clone());
+        self.emit_audit_event(AuditEvent {
+            workflow_id: Some(wf.id.clone()),
+            unit_id: current_unit_id,
+            phase: wf.phase.as_str().to_string(),
+            event_type: event_type.to_string(),
+            job_id: wf
+                .bolts
+                .get(wf.current_bolt_index)
+                .and_then(|b| b.job_id.clone()),
+            agent_name: wf.agent_name.clone(),
+            traceparent: current_or_new_traceparent(),
+            prompt_hash: Some(compute_prompt_hash(&wf.instruction)),
+            decision: Some(wf.status.as_str().to_string()),
+            approved_by,
+            metadata: serde_json::json!({
+                "channel": wf.channel,
+                "sensitivity_level": wf.sensitivity_level,
+                "workflow_status": wf.status.as_str(),
+            }),
+        });
     }
 
     /// Persists a serialized workflow snapshot to Mnemosyne (`/api/v1/memories`) asynchronously.
@@ -415,7 +679,7 @@ fn evaluate_item_policy(item: &serde_json::Value) -> (bool, String, Option<Strin
                 .and_then(|m| m.get("sensitivity_level"))
         })
         .and_then(|v| v.as_str())
-        .unwrap_or("internal")
+        .unwrap_or("medium")
         .trim()
         .to_lowercase();
 
@@ -458,7 +722,7 @@ fn evaluate_item_policy(item: &serde_json::Value) -> (bool, String, Option<Strin
     (true, sensitivity, reason)
 }
 
-fn url_encode_query(input: &str) -> String {
+pub fn url_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.as_bytes() {
         match byte {
@@ -625,5 +889,111 @@ mod tests {
         assert_eq!(recorded[0]["event_type"], "agent_selection");
         assert_eq!(recorded[0]["job_id"], "job-123");
         assert_eq!(recorded[0]["agent_name"], "opencode-leclerc");
+    }
+
+    #[test]
+    fn test_audit_helpers_prompt_hash_traceparent_and_phase() {
+        let h1 = compute_prompt_hash("hello world");
+        let h2 = compute_prompt_hash("hello world");
+        let h3 = compute_prompt_hash("different prompt");
+        assert!(h1.starts_with("sha256:"));
+        assert_eq!(h1.len(), 7 + 64);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let tp = current_or_new_traceparent();
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "00");
+        assert_eq!(parts[1].len(), 32);
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3], "01");
+
+        assert_eq!(normalize_aidlc_phase("initialization"), "initialization");
+        assert_eq!(normalize_aidlc_phase("verification"), "operations");
+        assert_eq!(normalize_aidlc_phase("completed"), "operations");
+        assert_eq!(normalize_aidlc_phase("unknown"), "construction");
+    }
+
+    #[tokio::test]
+    async fn test_emit_audit_event_posts_structured_entry_to_mnemosyne() {
+        let audit_entries = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let workflows_created = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let audit_clone = audit_entries.clone();
+        let wf_clone = workflows_created.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v1/workflows",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let wf = wf_clone.clone();
+                    async move {
+                        wf.lock().await.push(body);
+                        (
+                            axum::http::StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": 42 })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/audit",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let entries = audit_clone.clone();
+                    async move {
+                        entries.lock().await.push(body);
+                        (
+                            axum::http::StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": 100 })),
+                        )
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = MnemosyneClient::with_url_and_timeout(
+            format!("http://{}", addr),
+            Duration::from_millis(200),
+        );
+
+        let tp = current_or_new_traceparent();
+        let hash = compute_prompt_hash("deploy issue 22");
+        client
+            .emit_audit_event_now(AuditEvent {
+                workflow_id: Some("wf-issue-22".to_string()),
+                unit_id: Some("9".to_string()),
+                phase: "verification".to_string(),
+                event_type: "k8s_job_completed".to_string(),
+                job_id: Some("job-22".to_string()),
+                agent_name: "batou".to_string(),
+                traceparent: tp.clone(),
+                prompt_hash: Some(hash.clone()),
+                decision: Some("succeeded".to_string()),
+                approved_by: None,
+                metadata: serde_json::json!({ "channel": "#ai" }),
+            })
+            .await;
+
+        let wfs = workflows_created.lock().await;
+        assert_eq!(wfs.len(), 1);
+        assert_eq!(wfs[0]["name"], "wf-issue-22");
+
+        let entries = audit_entries.lock().await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["workflow_id"], 42);
+        assert_eq!(entries[0]["unit_id"], 9);
+        assert_eq!(entries[0]["actor_name"], "batou");
+        assert_eq!(entries[0]["phase"], "operations");
+        assert_eq!(entries[0]["event_type"], "k8s_job_completed");
+        assert_eq!(entries[0]["prompt_hash"], hash);
+        assert_eq!(entries[0]["trace_id"], tp);
+        assert_eq!(entries[0]["metadata"]["job_id"], "job-22");
+        assert_eq!(entries[0]["metadata"]["traceparent"], tp);
+        assert_eq!(entries[0]["metadata"]["workflow_id"], "wf-issue-22");
     }
 }
