@@ -21,6 +21,7 @@ pub struct WebState {
     pub agent_runner_image: String,
     pub slack_notifier: Arc<SlackNotifier>,
     pub gradium_tts: Arc<crate::tts::GradiumTts>,
+    pub quota_client: Arc<crate::quota::AntigravityQuotaClient>,
 }
 
 #[derive(Deserialize)]
@@ -77,25 +78,12 @@ pub async fn agent_reports_handler(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,
 ) -> Response {
-    let client_ip = crate::auth::extract_client_ip(&headers);
-    if client_ip != "cluster-local" {
-        let is_authed = if let Some(token) = crate::auth::extract_session_cookie(&headers) {
-            state.auth.validate_token(&token).await.is_some()
-        } else if let Some(token) = crate::auth::extract_bearer_token(&headers) {
-            state.auth.validate_api_key(&token) || state.auth.validate_token(&token).await.is_some()
-        } else if let Some((user, pass)) = crate::auth::extract_basic_auth(&headers) {
-            state.auth.validate_credentials(&user, &pass)
-        } else {
-            false
-        };
-
-        if !is_authed {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Authentification requise" })),
-            )
-                .into_response();
-        }
+    if !crate::auth::is_cluster_local_or_authed(&state.auth, &headers).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentification requise" })),
+        )
+            .into_response();
     }
 
     let reports = state.metrics.get_recent_executions().await;
@@ -104,6 +92,23 @@ pub async fn agent_reports_handler(
         "reports": reports
     }))
     .into_response()
+}
+
+// Antigravity accounts quota & token usage API (cluster-local or authenticated externally)
+pub async fn antigravity_quota_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::auth::is_cluster_local_or_authed(&state.auth, &headers).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentification requise" })),
+        )
+            .into_response();
+    }
+
+    let quota = state.quota_client.fetch_quota().await;
+    (StatusCode::OK, Json(quota)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3092,7 +3097,76 @@ mod tests {
             agent_runner_image: "ghcr.io/jzacharie/opencode:latest".to_string(),
             slack_notifier: Arc::new(SlackNotifier::new()),
             gradium_tts: Arc::new(crate::tts::GradiumTts::new()),
+            quota_client: Arc::new(crate::quota::AntigravityQuotaClient::with_config(
+                crate::quota::QuotaConfig {
+                    openobserve_url: "http://127.0.0.1:1".to_string(),
+                    openobserve_auth: None,
+                    accounts: vec![
+                        "joseph.zacharie.ai3@gmail.com".to_string(),
+                        "joseph.zacharie@gmail.com".to_string(),
+                    ],
+                    quota_5h_tokens: 5_000_000,
+                    quota_24h_tokens: 20_000_000,
+                    timeout: std::time::Duration::from_millis(200),
+                },
+            )),
         })
+    }
+
+    #[tokio::test]
+    async fn test_antigravity_quota_endpoint_auth_and_degraded_response() {
+        let mut state_inner = (*build_test_web_state().await).clone();
+        state_inner.auth = Arc::new(AuthConfig {
+            username: "admin".to_string(),
+            password_hash: "secret123".to_string(),
+            api_key: Some("test-api-key".to_string()),
+            allow_anonymous_metrics: true,
+            sessions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        });
+        let state = Arc::new(state_inner);
+
+        let app = Router::new()
+            .route("/api/quota/antigravity", get(antigravity_quota_handler))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // 1. External unauthenticated request (x-forwarded-for set) -> 401
+        let unauth_resp = client
+            .get(format!("{}/api/quota/antigravity", base))
+            .header("x-forwarded-for", "203.0.113.10")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. External request with valid Bearer API key -> 200 with graceful degradation
+        let authed_resp = client
+            .get(format!("{}/api/quota/antigravity", base))
+            .header("x-forwarded-for", "203.0.113.10")
+            .header("Authorization", "Bearer test-api-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed_resp.status(), StatusCode::OK);
+        let body: serde_json::Value = authed_resp.json().await.unwrap();
+        assert_eq!(body["telemetry_available"], false);
+        assert_eq!(body["status"], "UNKNOWN");
+        assert_eq!(body["accounts"].as_array().unwrap().len(), 2);
+
+        // 3. Cluster-local request (no x-forwarded-for) -> 200
+        let local_resp = client
+            .get(format!("{}/api/quota/antigravity", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -1,0 +1,752 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::time::Duration;
+use tracing::{debug, warn};
+
+const DEFAULT_OPENOBSERVE_URL: &str =
+    "http://o2-openobserve-router.openobserve.svc.cluster.local:5080/api/default";
+const DEFAULT_ACCOUNTS: [&str; 2] = ["joseph.zacharie.ai3@gmail.com", "joseph.zacharie@gmail.com"];
+const DEFAULT_QUOTA_5H_TOKENS: u64 = 5_000_000;
+const DEFAULT_QUOTA_24H_TOKENS: u64 = 20_000_000;
+const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+const LOW_THRESHOLD_PERCENT: f64 = 75.0;
+const SATURATED_THRESHOLD_PERCENT: f64 = 95.0;
+
+#[derive(Debug, Clone)]
+pub struct QuotaConfig {
+    pub openobserve_url: String,
+    pub openobserve_auth: Option<String>,
+    pub accounts: Vec<String>,
+    pub quota_5h_tokens: u64,
+    pub quota_24h_tokens: u64,
+    pub timeout: Duration,
+}
+
+impl QuotaConfig {
+    pub fn from_env() -> Self {
+        let openobserve_url = std::env::var("OPENOBSERVE_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_OPENOBSERVE_URL.to_string());
+
+        let openobserve_auth = std::env::var("OPENOBSERVE_AUTH")
+            .or_else(|_| std::env::var("OPENOBSERVE_AUTH_HEADER"))
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let accounts = std::env::var("ANTIGRAVITY_ACCOUNTS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| DEFAULT_ACCOUNTS.iter().map(|s| (*s).to_string()).collect());
+
+        let quota_5h_tokens = std::env::var("ANTIGRAVITY_QUOTA_5H_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_QUOTA_5H_TOKENS);
+
+        let quota_24h_tokens = std::env::var("ANTIGRAVITY_QUOTA_24H_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_QUOTA_24H_TOKENS);
+
+        let timeout_ms = std::env::var("OPENOBSERVE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+
+        Self {
+            openobserve_url,
+            openobserve_auth,
+            accounts,
+            quota_5h_tokens,
+            quota_24h_tokens,
+            timeout: Duration::from_millis(timeout_ms),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub used_tokens: u64,
+    pub quota_tokens: u64,
+    pub remaining_tokens: u64,
+    pub usage_percent: f64,
+    pub calls: u64,
+}
+
+impl WindowUsage {
+    fn from_raw(raw: &RawUsage, quota_tokens: u64) -> Self {
+        let used_tokens = raw.input_tokens.saturating_add(raw.output_tokens);
+        let remaining_tokens = quota_tokens.saturating_sub(used_tokens);
+        let usage_percent = compute_usage_percent(used_tokens, quota_tokens);
+        Self {
+            input_tokens: raw.input_tokens,
+            output_tokens: raw.output_tokens,
+            cache_read_tokens: raw.cache_read_tokens,
+            used_tokens,
+            quota_tokens,
+            remaining_tokens,
+            usage_percent,
+            calls: raw.calls,
+        }
+    }
+
+    fn unknown(quota_tokens: u64) -> Self {
+        Self {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            used_tokens: 0,
+            quota_tokens,
+            remaining_tokens: quota_tokens,
+            usage_percent: 0.0,
+            calls: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountQuota {
+    pub email: String,
+    pub role: String,
+    pub status: String,
+    pub usage_percent: f64,
+    pub used_tokens_5h: u64,
+    pub remaining_tokens_5h: u64,
+    pub usage_percent_5h: f64,
+    pub used_tokens_24h: u64,
+    pub remaining_tokens_24h: u64,
+    pub usage_percent_24h: f64,
+    pub window_5h: WindowUsage,
+    pub window_24h: WindowUsage,
+    pub recent_429_errors: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaLimits {
+    pub quota_5h_tokens: u64,
+    pub quota_24h_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AntigravityQuotaResponse {
+    pub telemetry_available: bool,
+    pub status: String,
+    pub can_launch: bool,
+    pub recommended_account: Option<String>,
+    pub recommended_role: Option<String>,
+    pub accounts: Vec<AccountQuota>,
+    pub limits: QuotaLimits,
+    pub checked_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RawUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    calls: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenObserveSearchRequest<'a> {
+    query: OpenObserveSqlQuery<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenObserveSqlQuery<'a> {
+    sql: &'a str,
+    start_time: i64,
+    end_time: i64,
+    from: u64,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenObserveSearchResponse {
+    #[serde(default)]
+    hits: Vec<serde_json::Value>,
+}
+
+#[derive(Clone)]
+pub struct AntigravityQuotaClient {
+    config: QuotaConfig,
+    http: reqwest::Client,
+}
+
+impl AntigravityQuotaClient {
+    pub fn from_env() -> Self {
+        Self::with_config(QuotaConfig::from_env())
+    }
+
+    pub fn with_config(config: QuotaConfig) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self { config, http }
+    }
+
+    pub async fn fetch_quota(&self) -> AntigravityQuotaResponse {
+        let now = Utc::now();
+        let now_us = now.timestamp_micros();
+        let start_5h_us = now_us - 5 * 3600 * 1_000_000;
+        let start_24h_us = now_us - 24 * 3600 * 1_000_000;
+        let checked_at = now.to_rfc3339();
+
+        let sql_usage = "SELECT user, COUNT(*) AS calls, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens FROM antigravity_llm_usage WHERE event = 'post_invocation' GROUP BY user";
+        let sql_events_429 = "SELECT user, COUNT(*) AS rate_limit_errors FROM antigravity_events WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY user";
+        let sql_tools_429 = "SELECT user, COUNT(*) AS rate_limit_errors FROM antigravity_tool_calls WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY user";
+
+        let (res_5h, res_24h, res_events_429, res_tools_429) = tokio::join!(
+            self.query_sql(sql_usage, start_5h_us, now_us),
+            self.query_sql(sql_usage, start_24h_us, now_us),
+            self.query_sql(sql_events_429, start_5h_us, now_us),
+            self.query_sql(sql_tools_429, start_5h_us, now_us),
+        );
+
+        let hits_5h = match res_5h {
+            Ok(hits) => hits,
+            Err(err) => {
+                warn!("[QUOTA] OpenObserve 5h query failed: {}", err);
+                return self.degraded_response(checked_at, err);
+            }
+        };
+
+        let hits_24h = match res_24h {
+            Ok(hits) => hits,
+            Err(err) => {
+                warn!("[QUOTA] OpenObserve 24h query failed: {}", err);
+                return self.degraded_response(checked_at, err);
+            }
+        };
+
+        let usage_5h_map = parse_usage_hits(&hits_5h);
+        let usage_24h_map = parse_usage_hits(&hits_24h);
+
+        let mut errors_429_map: HashMap<String, u64> = HashMap::new();
+        match res_events_429 {
+            Ok(hits) => merge_error_hits(&mut errors_429_map, &hits),
+            Err(err) => debug!(
+                "[QUOTA] antigravity_events 429 query skipped/failed: {}",
+                err
+            ),
+        }
+        match res_tools_429 {
+            Ok(hits) => merge_error_hits(&mut errors_429_map, &hits),
+            Err(err) => debug!(
+                "[QUOTA] antigravity_tool_calls 429 query skipped/failed: {}",
+                err
+            ),
+        }
+
+        let mut accounts = Vec::with_capacity(self.config.accounts.len());
+        for (idx, email) in self.config.accounts.iter().enumerate() {
+            let role = if idx == 0 { "primary" } else { "fallback" }.to_string();
+            let raw_5h = usage_5h_map.get(email).cloned().unwrap_or_default();
+            let raw_24h = usage_24h_map.get(email).cloned().unwrap_or_default();
+            let recent_429_errors = *errors_429_map.get(email).unwrap_or(&0);
+
+            let window_5h = WindowUsage::from_raw(&raw_5h, self.config.quota_5h_tokens);
+            let window_24h = WindowUsage::from_raw(&raw_24h, self.config.quota_24h_tokens);
+            let usage_percent = window_5h.usage_percent.max(window_24h.usage_percent);
+
+            let status = if recent_429_errors > 0 || usage_percent >= SATURATED_THRESHOLD_PERCENT {
+                "SATURATED"
+            } else if usage_percent >= LOW_THRESHOLD_PERCENT {
+                "LOW"
+            } else {
+                "OK"
+            }
+            .to_string();
+
+            accounts.push(AccountQuota {
+                email: email.clone(),
+                role,
+                status,
+                usage_percent,
+                used_tokens_5h: window_5h.used_tokens,
+                remaining_tokens_5h: window_5h.remaining_tokens,
+                usage_percent_5h: window_5h.usage_percent,
+                used_tokens_24h: window_24h.used_tokens,
+                remaining_tokens_24h: window_24h.remaining_tokens,
+                usage_percent_24h: window_24h.usage_percent,
+                window_5h,
+                window_24h,
+                recent_429_errors,
+            });
+        }
+
+        let recommended = accounts
+            .iter()
+            .filter(|a| a.status != "SATURATED")
+            .min_by_key(|a| {
+                let status_rank = if a.status == "OK" { 0 } else { 1 };
+                let role_rank = if a.role == "primary" { 0 } else { 1 };
+                (status_rank, role_rank)
+            });
+
+        let can_launch = recommended.is_some();
+        let recommended_account = recommended.map(|a| a.email.clone());
+        let recommended_role = recommended.map(|a| a.role.clone());
+
+        let global_status = if !can_launch {
+            "SATURATED"
+        } else if accounts.iter().any(|a| a.status == "OK") {
+            if accounts.first().map(|a| a.status == "OK").unwrap_or(false) {
+                "OK"
+            } else {
+                "LOW"
+            }
+        } else {
+            "LOW"
+        }
+        .to_string();
+
+        AntigravityQuotaResponse {
+            telemetry_available: true,
+            status: global_status,
+            can_launch,
+            recommended_account,
+            recommended_role,
+            accounts,
+            limits: QuotaLimits {
+                quota_5h_tokens: self.config.quota_5h_tokens,
+                quota_24h_tokens: self.config.quota_24h_tokens,
+            },
+            checked_at,
+            error: None,
+        }
+    }
+
+    async fn query_sql(
+        &self,
+        sql: &str,
+        start_time: i64,
+        end_time: i64,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let url = format!("{}/_search?type=logs", self.config.openobserve_url);
+        let payload = OpenObserveSearchRequest {
+            query: OpenObserveSqlQuery {
+                sql,
+                start_time,
+                end_time,
+                from: 0,
+                size: 100,
+            },
+        };
+
+        let mut req = self.http.post(&url).json(&payload);
+        if let Some(ref auth) = self.config.openobserve_auth {
+            req = req.header(reqwest::header::AUTHORIZATION, auth);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| sanitize_error_message(&format!("OpenObserve request error: {}", e)))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(160).collect();
+            return Err(sanitize_error_message(&format!(
+                "OpenObserve HTTP {}: {}",
+                status.as_u16(),
+                snippet
+            )));
+        }
+
+        let parsed: OpenObserveSearchResponse = resp
+            .json()
+            .await
+            .map_err(|e| sanitize_error_message(&format!("OpenObserve JSON parse error: {}", e)))?;
+
+        Ok(parsed.hits)
+    }
+
+    fn degraded_response(&self, checked_at: String, error: String) -> AntigravityQuotaResponse {
+        let accounts = self
+            .config
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(idx, email)| {
+                let role = if idx == 0 { "primary" } else { "fallback" }.to_string();
+                let window_5h = WindowUsage::unknown(self.config.quota_5h_tokens);
+                let window_24h = WindowUsage::unknown(self.config.quota_24h_tokens);
+                AccountQuota {
+                    email: email.clone(),
+                    role,
+                    status: "UNKNOWN".to_string(),
+                    usage_percent: 0.0,
+                    used_tokens_5h: 0,
+                    remaining_tokens_5h: self.config.quota_5h_tokens,
+                    usage_percent_5h: 0.0,
+                    used_tokens_24h: 0,
+                    remaining_tokens_24h: self.config.quota_24h_tokens,
+                    usage_percent_24h: 0.0,
+                    window_5h,
+                    window_24h,
+                    recent_429_errors: 0,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let recommended_account = accounts.first().map(|a| a.email.clone());
+        let recommended_role = accounts.first().map(|a| a.role.clone());
+
+        AntigravityQuotaResponse {
+            telemetry_available: false,
+            status: "UNKNOWN".to_string(),
+            can_launch: true,
+            recommended_account,
+            recommended_role,
+            accounts,
+            limits: QuotaLimits {
+                quota_5h_tokens: self.config.quota_5h_tokens,
+                quota_24h_tokens: self.config.quota_24h_tokens,
+            },
+            checked_at,
+            error: Some(error),
+        }
+    }
+}
+
+fn compute_usage_percent(used_tokens: u64, quota_tokens: u64) -> f64 {
+    if quota_tokens == 0 {
+        return 0.0;
+    }
+    let raw = (used_tokens as f64 / quota_tokens as f64) * 100.0;
+    let clamped = raw.clamp(0.0, 100.0);
+    (clamped * 100.0).round() / 100.0
+}
+
+fn extract_user_key(hit: &serde_json::Value) -> Option<String> {
+    hit.get("user")
+        .or_else(|| hit.get("user_email"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_u64(hit: &serde_json::Value, key: &str) -> u64 {
+    match hit.get(key) {
+        Some(v) => {
+            if let Some(u) = v.as_u64() {
+                u
+            } else if let Some(i) = v.as_i64() {
+                u64::try_from(i).unwrap_or(0)
+            } else if let Some(f) = v.as_f64() {
+                if f.is_finite() && f > 0.0 {
+                    f.round() as u64
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+fn parse_usage_hits(hits: &[serde_json::Value]) -> HashMap<String, RawUsage> {
+    let mut map = HashMap::new();
+    for hit in hits {
+        if let Some(user) = extract_user_key(hit) {
+            let entry = map.entry(user).or_insert_with(RawUsage::default);
+            entry.input_tokens = entry
+                .input_tokens
+                .saturating_add(extract_u64(hit, "input_tokens"));
+            entry.output_tokens = entry
+                .output_tokens
+                .saturating_add(extract_u64(hit, "output_tokens"));
+            entry.cache_read_tokens = entry
+                .cache_read_tokens
+                .saturating_add(extract_u64(hit, "cache_read_tokens"));
+            entry.calls = entry.calls.saturating_add(extract_u64(hit, "calls"));
+        }
+    }
+    map
+}
+
+fn merge_error_hits(target: &mut HashMap<String, u64>, hits: &[serde_json::Value]) {
+    for hit in hits {
+        if let Some(user) = extract_user_key(hit) {
+            let count = extract_u64(hit, "rate_limit_errors");
+            let entry = target.entry(user).or_insert(0);
+            *entry = entry.saturating_add(count);
+        }
+    }
+}
+
+fn sanitize_error_message(msg: &str) -> String {
+    // Strip any embedded credentials or URLs from reqwest error strings
+    let mut sanitized = msg.to_string();
+    if let Some(idx) = sanitized.find("for url (") {
+        sanitized.truncate(idx);
+        sanitized = sanitized.trim().to_string();
+    }
+    sanitized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct MockO2State {
+        status: StatusCode,
+        usage_5h: Vec<serde_json::Value>,
+        usage_24h: Vec<serde_json::Value>,
+        events_429: Vec<serde_json::Value>,
+        tools_429: Vec<serde_json::Value>,
+    }
+
+    async fn mock_o2_search(
+        State(state): State<Arc<MockO2State>>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        if state.status != StatusCode::OK {
+            return (
+                state.status,
+                Json(
+                    serde_json::json!({ "code": state.status.as_u16(), "message": "upstream failure" }),
+                ),
+            );
+        }
+
+        let sql = body["query"]["sql"].as_str().unwrap_or("");
+        let start_time = body["query"]["start_time"].as_i64().unwrap_or(0);
+        let end_time = body["query"]["end_time"].as_i64().unwrap_or(0);
+        let window_us = end_time - start_time;
+
+        let hits = if sql.contains("antigravity_events") {
+            state.events_429.clone()
+        } else if sql.contains("antigravity_tool_calls") {
+            state.tools_429.clone()
+        } else if window_us <= 6 * 3600 * 1_000_000 {
+            state.usage_5h.clone()
+        } else {
+            state.usage_24h.clone()
+        };
+
+        (StatusCode::OK, Json(serde_json::json!({ "hits": hits })))
+    }
+
+    async fn spawn_mock_o2(state: MockO2State) -> String {
+        let app = Router::new()
+            .route("/_search", post(mock_o2_search))
+            .with_state(Arc::new(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{}", addr)
+    }
+
+    fn test_config(url: String) -> QuotaConfig {
+        QuotaConfig {
+            openobserve_url: url,
+            openobserve_auth: Some("Basic c2VjcmV0LXRva2Vu".to_string()),
+            accounts: vec![
+                "joseph.zacharie.ai3@gmail.com".to_string(),
+                "joseph.zacharie@gmail.com".to_string(),
+            ],
+            quota_5h_tokens: 1_000_000,
+            quota_24h_tokens: 4_000_000,
+            timeout: Duration::from_secs(2),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_quota_happy_path_primary_ok() {
+        let url = spawn_mock_o2(MockO2State {
+            status: StatusCode::OK,
+            usage_5h: vec![
+                serde_json::json!({
+                    "user": "joseph.zacharie.ai3@gmail.com",
+                    "calls": 12,
+                    "input_tokens": 150_000,
+                    "output_tokens": 50_000,
+                    "cache_read_tokens": 300_000
+                }),
+                serde_json::json!({
+                    "user": "joseph.zacharie@gmail.com",
+                    "calls": 3,
+                    "input_tokens": 40_000,
+                    "output_tokens": 10_000,
+                    "cache_read_tokens": 0
+                }),
+            ],
+            usage_24h: vec![serde_json::json!({
+                "user": "joseph.zacharie.ai3@gmail.com",
+                "calls": 40,
+                "input_tokens": 700_000,
+                "output_tokens": 100_000,
+                "cache_read_tokens": 900_000
+            })],
+            events_429: vec![],
+            tools_429: vec![],
+        })
+        .await;
+
+        let client = AntigravityQuotaClient::with_config(test_config(url));
+        let resp = client.fetch_quota().await;
+
+        assert!(resp.telemetry_available);
+        assert_eq!(resp.status, "OK");
+        assert!(resp.can_launch);
+        assert_eq!(
+            resp.recommended_account.as_deref(),
+            Some("joseph.zacharie.ai3@gmail.com")
+        );
+        assert_eq!(resp.recommended_role.as_deref(), Some("primary"));
+        assert_eq!(resp.accounts.len(), 2);
+
+        let primary = &resp.accounts[0];
+        assert_eq!(primary.role, "primary");
+        assert_eq!(primary.status, "OK");
+        assert_eq!(primary.used_tokens_5h, 200_000);
+        assert_eq!(primary.remaining_tokens_5h, 800_000);
+        assert_eq!(primary.usage_percent_5h, 20.0);
+        assert_eq!(primary.used_tokens_24h, 800_000);
+        assert_eq!(primary.remaining_tokens_24h, 3_200_000);
+        assert_eq!(primary.usage_percent_24h, 20.0);
+        assert_eq!(primary.recent_429_errors, 0);
+        assert!(resp.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_primary_saturated_recommends_fallback() {
+        let url = spawn_mock_o2(MockO2State {
+            status: StatusCode::OK,
+            usage_5h: vec![serde_json::json!({
+                "user": "joseph.zacharie.ai3@gmail.com",
+                "calls": 50,
+                "input_tokens": 400_000,
+                "output_tokens": 100_000,
+                "cache_read_tokens": 0
+            })],
+            usage_24h: vec![],
+            events_429: vec![serde_json::json!({
+                "user": "joseph.zacharie.ai3@gmail.com",
+                "rate_limit_errors": 2
+            })],
+            tools_429: vec![serde_json::json!({
+                "user": "joseph.zacharie.ai3@gmail.com",
+                "rate_limit_errors": 1
+            })],
+        })
+        .await;
+
+        let client = AntigravityQuotaClient::with_config(test_config(url));
+        let resp = client.fetch_quota().await;
+
+        assert!(resp.telemetry_available);
+        assert_eq!(resp.accounts[0].status, "SATURATED");
+        assert_eq!(resp.accounts[0].recent_429_errors, 3);
+        assert_eq!(resp.accounts[1].status, "OK");
+        assert!(resp.can_launch);
+        assert_eq!(
+            resp.recommended_account.as_deref(),
+            Some("joseph.zacharie@gmail.com")
+        );
+        assert_eq!(resp.recommended_role.as_deref(), Some("fallback"));
+    }
+
+    #[tokio::test]
+    async fn test_quota_both_saturated_blocks_launch() {
+        let url = spawn_mock_o2(MockO2State {
+            status: StatusCode::OK,
+            usage_5h: vec![
+                serde_json::json!({
+                    "user": "joseph.zacharie.ai3@gmail.com",
+                    "calls": 100,
+                    "input_tokens": 960_000,
+                    "output_tokens": 40_000,
+                    "cache_read_tokens": 0
+                }),
+                serde_json::json!({
+                    "user": "joseph.zacharie@gmail.com",
+                    "calls": 100,
+                    "input_tokens": 950_000,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0
+                }),
+            ],
+            usage_24h: vec![],
+            events_429: vec![],
+            tools_429: vec![],
+        })
+        .await;
+
+        let client = AntigravityQuotaClient::with_config(test_config(url));
+        let resp = client.fetch_quota().await;
+
+        assert!(resp.telemetry_available);
+        assert_eq!(resp.status, "SATURATED");
+        assert!(!resp.can_launch);
+        assert!(resp.recommended_account.is_none());
+        assert!(resp.recommended_role.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_graceful_degradation_on_http_error_and_no_secret_leak() {
+        let url = spawn_mock_o2(MockO2State {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            usage_5h: vec![],
+            usage_24h: vec![],
+            events_429: vec![],
+            tools_429: vec![],
+        })
+        .await;
+
+        let client = AntigravityQuotaClient::with_config(test_config(url));
+        let resp = client.fetch_quota().await;
+
+        assert!(!resp.telemetry_available);
+        assert_eq!(resp.status, "UNKNOWN");
+        assert_eq!(resp.accounts.len(), 2);
+        assert_eq!(resp.accounts[0].status, "UNKNOWN");
+        assert_eq!(resp.accounts[1].status, "UNKNOWN");
+        let err = resp.error.unwrap_or_default();
+        assert!(err.contains("500"));
+        assert!(!err.contains("c2VjcmV0LXRva2Vu"));
+    }
+
+    #[tokio::test]
+    async fn test_quota_graceful_degradation_on_unreachable_host() {
+        let mut cfg = test_config("http://127.0.0.1:1".to_string());
+        cfg.timeout = Duration::from_millis(300);
+        let client = AntigravityQuotaClient::with_config(cfg);
+        let resp = client.fetch_quota().await;
+
+        assert!(!resp.telemetry_available);
+        assert_eq!(resp.status, "UNKNOWN");
+        let serialized = serde_json::to_string(&resp).unwrap();
+        assert!(!serialized.contains("c2VjcmV0LXRva2Vu"));
+    }
+}
