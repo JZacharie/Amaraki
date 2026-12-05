@@ -956,6 +956,16 @@ async fn spawn_agent_job_internal(
     }
 
     if is_antigravity {
+        if let Ok(accounts_csv) = std::env::var("ANTIGRAVITY_ACCOUNTS") {
+            let trimmed = accounts_csv.trim();
+            if !trimmed.is_empty()
+                && !env_list
+                    .iter()
+                    .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("ANTIGRAVITY_ACCOUNTS"))
+            {
+                env_list.push(json!({ "name": "ANTIGRAVITY_ACCOUNTS", "value": trimmed }));
+            }
+        }
         let auth_pvc = std::env::var("ANTIGRAVITY_AUTH_PVC")
             .unwrap_or_else(|_| "antigravity-auth-pvc".to_string());
         if !auth_pvc.is_empty() {
@@ -1663,11 +1673,35 @@ poll_once()
   fi
 
   if [ "$EXIT_CODE" -ne 0 ] || [ "$IS_SATURATED" -eq 1 ]; then
-    TS_FALLBACK=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    echo "⚠️ [$TS_FALLBACK] [AGY_FALLBACK] Détection de saturation ou échec avec le compte principal $PRIMARY_ACC (exit code: $EXIT_CODE, saturé: $IS_SATURATED)."
-    echo "🔄 [$TS_FALLBACK] [AGY_FALLBACK] Bascule automatique vers le compte de secours : $FALLBACK_ACC"
-    apply_agy_account "$FALLBACK_ACC"
-    exec_agy_with_stream
+    DEFAULT_BACKUP_CSV="joseph.zacharie@gmail.com,ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org"
+    BACKUP_CANDIDATES="${ANTIGRAVITY_BACKUP_ACCOUNTS:-${ANTIGRAVITY_ACCOUNTS:-$FALLBACK_ACC,$DEFAULT_BACKUP_CSV}}"
+    TRIED_ACCS=",$PRIMARY_ACC,"
+    OLD_IFS="$IFS"
+    IFS=','
+    for CAND_ACC in $BACKUP_CANDIDATES; do
+      CAND_ACC=$(printf '%s' "$CAND_ACC" | tr -d '[:space:]')
+      [ -z "$CAND_ACC" ] && continue
+      case "$TRIED_ACCS" in
+        *",$CAND_ACC,"*) continue ;;
+      esac
+      TRIED_ACCS="${TRIED_ACCS}${CAND_ACC},"
+      if [ "$CAND_ACC" != "$FALLBACK_ACC" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/antigravity-cli" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/keyrings" ]; then
+        continue
+      fi
+      TS_FALLBACK=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+      echo "⚠️ [$TS_FALLBACK] [AGY_FALLBACK] Détection de saturation ou échec (exit code: $EXIT_CODE, saturé: $IS_SATURATED)."
+      echo "🔄 [$TS_FALLBACK] [AGY_FALLBACK] Bascule automatique vers le compte de secours : $CAND_ACC"
+      apply_agy_account "$CAND_ACC"
+      exec_agy_with_stream
+      IS_SATURATED=0
+      if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded" "$TMP_LOG" 2>/dev/null; then
+        IS_SATURATED=1
+      fi
+      if [ "$EXIT_CODE" -eq 0 ] && [ "$IS_SATURATED" -eq 0 ]; then
+        break
+      fi
+    done
+    IFS="$OLD_IFS"
   fi
   rm -f "$TMP_LOG"
 else
