@@ -366,7 +366,14 @@ pub async fn fetch_mnemosyne_actors(
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let actors_url = format!("{}/api/v1/actors", mnemosyne_url);
-    if let Ok(resp) = client.get(&actors_url).send().await {
+    let mut req = client.get(&actors_url);
+    if let Ok(key) = std::env::var("AMARAKI_API_KEY") {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            req = req.bearer_auth(trimmed);
+        }
+    }
+    if let Ok(resp) = req.send().await {
         if resp.status().is_success() {
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 let list = val
