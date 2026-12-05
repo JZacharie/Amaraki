@@ -2,6 +2,7 @@ use crate::auth::extract_client_ip;
 use crate::k8s;
 use crate::metrics::MetricsStore;
 use crate::mnemosyne::MnemosyneClient;
+use crate::orchestrator::OrchestratorService;
 use crate::slack::SlackNotifier;
 use crate::tts::GradiumTts;
 use axum::{
@@ -88,6 +89,7 @@ pub struct TriggerState {
     pub mnemosyne: Arc<MnemosyneClient>,
     pub rate_limiter: Arc<RateLimiter>,
     pub sim_completion_delay: Duration,
+    pub orchestrator: Option<Arc<OrchestratorService>>,
 }
 
 impl TriggerState {
@@ -113,6 +115,7 @@ impl TriggerState {
                 Duration::from_secs(DEFAULT_RATE_LIMIT_WINDOW_SECS),
             )),
             sim_completion_delay: Duration::from_secs(2),
+            orchestrator: None,
         }
     }
 }
@@ -238,6 +241,69 @@ pub async fn trigger_handler(
     let issue_ctx =
         crate::metrics::extract_issue_context(payload.context.as_ref(), &effective_prompt);
 
+    // Verrou par dépôt Git (1 agent actif max par repo) si un contexte repo est détecté
+    let repo_reservation =
+        if let (Some(ref orch), Some(ref ctx)) = (&state.orchestrator, &issue_ctx) {
+            if let Some(ref repo) = ctx.repo {
+                let res = match orch
+                    .repo_locks
+                    .try_acquire_in_flight(repo, ctx.number, Some(&agent_name))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(blocking) => {
+                        warn!(
+                            "[TRIGGER] 🔒 Refus TOCTOU sur {} (issue {:?})",
+                            repo, ctx.number
+                        );
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "error": "repo_locked",
+                                "message": format!("Un lancement est déjà en cours sur {}", repo),
+                                "repo": repo,
+                                "blocking_lock": blocking,
+                            })),
+                        )
+                            .into_response();
+                    }
+                };
+
+                if let Some(blocking) = orch
+                    .find_repo_lock(
+                        repo,
+                        &state.metrics,
+                        state.k8s_client.as_ref(),
+                        &state.namespace,
+                        true,
+                    )
+                    .await
+                {
+                    res.release().await;
+                    warn!(
+                        "[TRIGGER] 🔒 Dépôt verrouillé {} (source={})",
+                        repo, blocking.source
+                    );
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "repo_locked",
+                            "message": format!("Un agent ou une PR est déjà actif sur {}", repo),
+                            "repo": repo,
+                            "blocking_lock": blocking,
+                        })),
+                    )
+                        .into_response();
+                }
+
+                Some(res)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     info!(
         "[TRIGGER] 🚀 Déclenchement API v1: agent='{}', source='{}', session='{}', callback={}",
         agent_name,
@@ -249,6 +315,9 @@ pub async fn trigger_handler(
     if let Some(ref client) = state.k8s_client {
         match k8s::check_agent_configmap_exists(client, &state.namespace, &agent_name).await {
             Ok(false) => {
+                if let Some(res) = repo_reservation {
+                    res.release().await;
+                }
                 state.metrics.record_request(false);
                 return (
                     StatusCode::NOT_FOUND,
@@ -259,6 +328,9 @@ pub async fn trigger_handler(
                     .into_response();
             }
             Err(e) => {
+                if let Some(res) = repo_reservation {
+                    res.release().await;
+                }
                 state.metrics.record_request(false);
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -272,6 +344,9 @@ pub async fn trigger_handler(
         let mcp_warnings =
             k8s::check_agent_mcp_readiness(client, &state.namespace, &agent_name).await;
         if !mcp_warnings.is_empty() {
+            if let Some(res) = repo_reservation {
+                res.release().await;
+            }
             state.metrics.record_request(false);
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -297,6 +372,9 @@ pub async fn trigger_handler(
         .await
         {
             Ok(job_id) => {
+                if let Some(res) = repo_reservation {
+                    res.release().await;
+                }
                 if let Some(cb_url) = callback_url {
                     state.metrics.register_job_callback(&job_id, cb_url).await;
                 }
@@ -329,6 +407,9 @@ pub async fn trigger_handler(
                     .into_response()
             }
             Err(e) => {
+                if let Some(res) = repo_reservation {
+                    res.release().await;
+                }
                 error!("[TRIGGER] 💥 Erreur spawn K8s job: {}", e);
                 state.metrics.record_request(false);
                 (
@@ -365,6 +446,9 @@ pub async fn trigger_handler(
                 .metrics
                 .set_execution_context(&sim_id, issue_ctx, None)
                 .await;
+        }
+        if let Some(res) = repo_reservation {
+            res.release().await;
         }
 
         let metrics_clone = state.metrics.clone();
@@ -736,5 +820,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_trigger_enforces_repo_lock_when_orchestrator_attached() {
+        use crate::orchestrator::OrchestratorService;
+        use crate::quota::{AntigravityQuotaClient, QuotaConfig};
+
+        let quota_client = Arc::new(AntigravityQuotaClient::with_config(QuotaConfig {
+            openobserve_url: "http://127.0.0.1:1".to_string(),
+            openobserve_auth: None,
+            accounts: vec!["primary@example.com".to_string()],
+            quota_5h_tokens: 5_000_000,
+            quota_24h_tokens: 20_000_000,
+            timeout: Duration::from_millis(50),
+        }));
+        let mut orch = OrchestratorService::from_env(quota_client);
+        orch.github_api_url = "http://127.0.0.1:1".to_string();
+
+        let auth = test_auth("trigger-lock-key");
+        let metrics = Arc::new(MetricsStore::with_mnemosyne_url("http://127.0.0.1:1"));
+        let mnemosyne = Arc::new(MnemosyneClient::with_url_and_timeout(
+            "http://127.0.0.1:1",
+            Duration::from_millis(80),
+        ));
+        let mut state = TriggerState::new(
+            None,
+            "amaraki".to_string(),
+            "ghcr.io/jzacharie/opencode:latest".to_string(),
+            metrics,
+            Arc::new(SlackNotifier::new()),
+            Arc::new(GradiumTts::new()),
+            mnemosyne,
+        );
+        state.sim_completion_delay = Duration::from_millis(400);
+        state.orchestrator = Some(Arc::new(orch));
+
+        let auth_clone = auth.clone();
+        let app = router(Arc::new(state)).route_layer(middleware::from_fn(move |req, next| {
+            let auth = auth_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // 1st trigger on JZacharie/Amaraki -> 202
+        let r1 = client
+            .post(format!("{}/api/v1/trigger", base_url))
+            .bearer_auth("trigger-lock-key")
+            .json(&serde_json::json!({
+                "instruction": "Traite JZacharie/Amaraki#35",
+                "context": { "repo": "JZacharie/Amaraki", "issue_number": 35 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::ACCEPTED);
+
+        // 2nd trigger on same repo while 1st is still running -> 409 repo_locked
+        let r2 = client
+            .post(format!("{}/api/v1/trigger", base_url))
+            .bearer_auth("trigger-lock-key")
+            .json(&serde_json::json!({
+                "instruction": "Traite JZacharie/Amaraki#36",
+                "context": { "repo": "Amaraki", "issue_number": 36 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(body["error"], "repo_locked");
     }
 }
