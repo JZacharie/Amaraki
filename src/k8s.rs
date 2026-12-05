@@ -24,6 +24,18 @@ pub struct AgentGitRepo {
     pub token_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentResourcesConfig {
+    #[serde(default, alias = "cpuRequest")]
+    pub cpu_request: Option<String>,
+    #[serde(default, alias = "memoryRequest")]
+    pub memory_request: Option<String>,
+    #[serde(default, alias = "cpuLimit")]
+    pub cpu_limit: Option<String>,
+    #[serde(default, alias = "memoryLimit")]
+    pub memory_limit: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfigMapData {
     pub name: String,
@@ -47,6 +59,8 @@ pub struct AgentConfigMapData {
     pub service_account: Option<String>,
     #[serde(default, alias = "activeDeadlineSeconds")]
     pub active_deadline_seconds: Option<i64>,
+    #[serde(default)]
+    pub resources: Option<AgentResourcesConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +212,7 @@ pub async fn get_agent_config(
                         thinking: None,
                         service_account: None,
                         active_deadline_seconds: None,
+                        resources: None,
                     }));
                 }
             }
@@ -957,6 +972,8 @@ async fn spawn_agent_job_internal(
         }
     }
 
+    let resources_spec = build_agent_resources(maybe_config.as_ref());
+
     // Inject traceparent & prompt_hash for end-to-end AI-DLC audit correlation
     let traceparent = crate::mnemosyne::current_or_new_traceparent();
     let prompt_hash = crate::mnemosyne::compute_prompt_hash(prompt);
@@ -1032,8 +1049,84 @@ async fn spawn_agent_job_internal(
                         "image": agent_runner_image,
                         "imagePullPolicy": "IfNotPresent",
                         "command": ["/bin/sh", "-c"],
-                        "args": [
-                            r#"
+                        "args": [build_agent_bootstrap_script()],
+                        "resources": resources_spec,
+                        "securityContext": {
+                            "runAsNonRoot": true,
+                            "runAsUser": 1000,
+                            "allowPrivilegeEscalation": false
+                        },
+                        "env": env_list,
+                        "envFrom": env_from,
+                        "volumeMounts": volume_mounts
+                    }],
+                    "volumes": volumes
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    jobs.create(&Default::default(), &job_manifest).await?;
+    info!(
+        "[ACTION] 🚀 Pilotage K8s: Job '{}' créé avec succès pour l'agent '{}' (modèle: '{}', namespace: '{}', canal: '{}')",
+        job_id, agent_name, model, ns, channel
+    );
+
+    // Record spawn in metrics store
+    metrics
+        .record_agent_spawn(&job_id, agent_name, &model, channel, prompt)
+        .await;
+    if effective_issue.is_some() {
+        metrics
+            .set_execution_context(&job_id, effective_issue, None)
+            .await;
+    }
+
+    Ok(job_id)
+}
+
+/// Construit les `resources.requests` / `resources.limits` K8s d'un Job agent
+/// afin d'éviter la classe `BestEffort` et garantir une QoS `Burstable`.
+pub fn build_agent_resources(maybe_config: Option<&AgentConfigMapData>) -> serde_json::Value {
+    let cfg_res = maybe_config.and_then(|cfg| cfg.resources.as_ref());
+    let non_empty = |opt: Option<&String>| {
+        opt.map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let env_or_default = |key: &str, default: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    };
+
+    let cpu_req = non_empty(cfg_res.and_then(|r| r.cpu_request.as_ref()))
+        .unwrap_or_else(|| env_or_default("AGENT_CPU_REQUEST", "250m"));
+    let mem_req = non_empty(cfg_res.and_then(|r| r.memory_request.as_ref()))
+        .unwrap_or_else(|| env_or_default("AGENT_MEMORY_REQUEST", "512Mi"));
+    let cpu_lim = non_empty(cfg_res.and_then(|r| r.cpu_limit.as_ref()))
+        .unwrap_or_else(|| env_or_default("AGENT_CPU_LIMIT", "2000m"));
+    let mem_lim = non_empty(cfg_res.and_then(|r| r.memory_limit.as_ref()))
+        .unwrap_or_else(|| env_or_default("AGENT_MEMORY_LIMIT", "4Gi"));
+
+    json!({
+        "requests": {
+            "cpu": cpu_req,
+            "memory": mem_req
+        },
+        "limits": {
+            "cpu": cpu_lim,
+            "memory": mem_lim
+        }
+    })
+}
+
+/// Script de bootstrap exécuté par les Pods Jobs agents.
+pub fn build_agent_bootstrap_script() -> String {
+    r#"
 TS_START=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 SEC_START=$(date +%s)
 if [ -f /etc/agent/context/prompt.txt ]; then
@@ -1153,18 +1246,21 @@ for alt in ['~/.config/antigravity/settings.json', '~/.gemini/config/config.json
 " 2>/dev/null || true
 
   mkdir -p "$HOME/bin" "$HOME/.local/bin"
-  export PATH="$HOME/bin:$HOME/.local/bin:$PATH"
+  export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
   if ! command -v agy >/dev/null 2>&1; then
     echo "[$TS_START] [AGY_INIT] Installation d'Antigravity CLI (agy)..."
-    curl -fsSL --connect-timeout 15 --max-time 120 https://antigravity.google/cli/install.sh | bash -s -- --dir "$HOME/bin" 2>/dev/null || true
-    if [ -f "$HOME/.local/bin/agy" ] && [ ! -f "$HOME/bin/agy" ]; then
-      ln -sf "$HOME/.local/bin/agy" "$HOME/bin/agy" || true
-    fi
+    (
+      curl -fsSL --connect-timeout 15 --max-time 120 https://antigravity.google/cli/install.sh | bash -s -- --dir "$HOME/bin" 2>/dev/null || true
+      if [ -f "$HOME/.local/bin/agy" ] && [ ! -f "$HOME/bin/agy" ]; then
+        ln -sf "$HOME/.local/bin/agy" "$HOME/bin/agy" || true
+      fi
+    ) &
   fi
 fi
 
-# Vérification et installation automatique des outils CLI (kubectl, gh, helm) si absents
-mkdir -p "$HOME/bin"
+# Vérification rapide des outils CLI pré-embarqués (kubectl, gh, helm) + téléchargement parallèle si absents
+mkdir -p "$HOME/bin" "$HOME/.local/bin"
+export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 ARCH_UNAME=$(uname -m)
 case "$ARCH_UNAME" in
   x86_64|amd64) BIN_ARCH="amd64" ;;
@@ -1174,25 +1270,29 @@ esac
 
 if ! command -v kubectl >/dev/null 2>&1; then
   echo "[$TS_START] [K8S_INIT] ⚙️ Téléchargement du binaire kubectl..."
-  curl -fsSL -o "$HOME/bin/kubectl" "https://dl.k8s.io/release/v1.31.0/bin/linux/${BIN_ARCH}/kubectl" 2>/dev/null && chmod +x "$HOME/bin/kubectl" || true
+  (curl -fsSL -o "$HOME/bin/kubectl" "https://dl.k8s.io/release/v1.31.0/bin/linux/${BIN_ARCH}/kubectl" 2>/dev/null && chmod +x "$HOME/bin/kubectl" || true) &
 fi
 if ! command -v gh >/dev/null 2>&1; then
   echo "[$TS_START] [GH_INIT] ⚙️ Téléchargement du binaire GitHub CLI (gh)..."
-  GH_VER="2.67.0"
-  curl -fsSL --connect-timeout 15 --max-time 60 "https://github.com/cli/cli/releases/download/v${GH_VER}/gh_${GH_VER}_linux_${BIN_ARCH}.tar.gz" -o /tmp/gh.tar.gz 2>/dev/null && \
-  tar -xzf /tmp/gh.tar.gz -C /tmp 2>/dev/null && \
-  mv "/tmp/gh_${GH_VER}_linux_${BIN_ARCH}/bin/gh" "$HOME/bin/gh" 2>/dev/null && \
-  chmod +x "$HOME/bin/gh" && rm -rf /tmp/gh* 2>/dev/null || echo "⚠️ Avertissement : échec installation gh CLI"
+  (
+    GH_VER="2.67.0"
+    curl -fsSL --connect-timeout 15 --max-time 60 "https://github.com/cli/cli/releases/download/v${GH_VER}/gh_${GH_VER}_linux_${BIN_ARCH}.tar.gz" -o /tmp/gh.tar.gz 2>/dev/null && \
+    tar -xzf /tmp/gh.tar.gz -C /tmp 2>/dev/null && \
+    mv "/tmp/gh_${GH_VER}_linux_${BIN_ARCH}/bin/gh" "$HOME/bin/gh" 2>/dev/null && \
+    chmod +x "$HOME/bin/gh" && rm -rf /tmp/gh* 2>/dev/null || echo "⚠️ Avertissement : échec installation gh CLI"
+  ) &
 fi
 if ! command -v helm >/dev/null 2>&1; then
   echo "[$TS_START] [HELM_INIT] ⚙️ Téléchargement du binaire Helm..."
-  HELM_VER="v3.17.1"
-  curl -fsSL --connect-timeout 15 --max-time 60 "https://get.helm.sh/helm-${HELM_VER}-linux-${BIN_ARCH}.tar.gz" -o /tmp/helm.tar.gz 2>/dev/null && \
-  tar -xzf /tmp/helm.tar.gz -C /tmp 2>/dev/null && \
-  mv "/tmp/linux-${BIN_ARCH}/helm" "$HOME/bin/helm" 2>/dev/null && \
-  chmod +x "$HOME/bin/helm" && rm -rf /tmp/helm.tar.gz "/tmp/linux-${BIN_ARCH}" 2>/dev/null || echo "⚠️ Avertissement : échec installation helm CLI"
+  (
+    HELM_VER="v3.17.1"
+    curl -fsSL --connect-timeout 15 --max-time 60 "https://get.helm.sh/helm-${HELM_VER}-linux-${BIN_ARCH}.tar.gz" -o /tmp/helm.tar.gz 2>/dev/null && \
+    tar -xzf /tmp/helm.tar.gz -C /tmp 2>/dev/null && \
+    mv "/tmp/linux-${BIN_ARCH}/helm" "$HOME/bin/helm" 2>/dev/null && \
+    chmod +x "$HOME/bin/helm" && rm -rf /tmp/helm.tar.gz "/tmp/linux-${BIN_ARCH}" 2>/dev/null || echo "⚠️ Avertissement : échec installation helm CLI"
+  ) &
 fi
-export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+wait
 
 # Espace de travail des serveurs MCP locaux (filesystem/git). L'image runner
 # fournit /home/developer mais pas ce dossier : le serveur MCP filesystem refuse
@@ -1238,6 +1338,7 @@ if [ -n "$AGENT_GIT_REPOS" ]; then
 
   python3 -c "
 import os, json, subprocess, shutil
+from concurrent.futures import ThreadPoolExecutor
 
 raw = os.environ.get('AGENT_GIT_REPOS', '[]')
 try:
@@ -1250,10 +1351,10 @@ workspace = os.path.expanduser('~/workspace')
 home = os.path.expanduser('~')
 agent_name = os.environ.get('AGENT_NAME') or 'agent'
 
-for r in repos:
+def sync_repo(r):
     url = r.get('url', '')
     if not url:
-        continue
+        return
     name = r.get('name') or url.rstrip('/').split('/')[-1].replace('.git', '')
     branch = r.get('branch') or 'main'
     rel_path = r.get('path') or name
@@ -1265,21 +1366,17 @@ for r in repos:
     if token and 'https://' in url and '@' not in url:
         clone_url = url.replace('https://', f'https://x-access-token:{token}@')
 
-    print(f'==> Synchronisation du repo [{name}] (branche: {branch}) vers {target_dir}...')
+    logs = [f'==> Synchronisation shallow du repo [{name}] (branche: {branch}) vers {target_dir}...']
     if os.path.exists(target_dir) and os.path.exists(os.path.join(target_dir, '.git')):
-        subprocess.run(['git', 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'], cwd=target_dir, capture_output=True)
-        subprocess.run(['git', 'fetch', 'origin'], cwd=target_dir, capture_output=True)
+        subprocess.run(['git', 'fetch', '--depth', '1', 'origin', branch], cwd=target_dir, capture_output=True)
         subprocess.run(['git', 'checkout', branch], cwd=target_dir, capture_output=True)
         subprocess.run(['git', 'pull', '--rebase', 'origin', branch], cwd=target_dir, capture_output=True)
     else:
         os.makedirs(os.path.dirname(target_dir), exist_ok=True)
-        res = subprocess.run(['git', 'clone', '--branch', branch, '--no-single-branch', '--depth', '50', clone_url, target_dir], capture_output=True, text=True)
+        res = subprocess.run(['git', 'clone', '--depth', '1', '--single-branch', '--branch', branch, clone_url, target_dir], capture_output=True, text=True)
         if res.returncode != 0:
-            print(f'⚠️ Échec clone direct (branche {branch}) : {res.stderr.strip()}. Tentative clone standard...')
-            subprocess.run(['git', 'clone', clone_url, target_dir], capture_output=True)
-        if os.path.exists(os.path.join(target_dir, '.git')):
-            subprocess.run(['git', 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'], cwd=target_dir, capture_output=True)
-            subprocess.run(['git', 'fetch', 'origin'], cwd=target_dir, capture_output=True)
+            logs.append(f'⚠️ Échec clone direct (branche {branch}) : {res.stderr.strip()}. Tentative clone shallow standard...')
+            subprocess.run(['git', 'clone', '--depth', '1', clone_url, target_dir], capture_output=True)
 
     if os.path.exists(target_dir):
         # 1. Découverte de skills locaux dans le repo
@@ -1295,7 +1392,7 @@ for r in repos:
                 if not os.path.exists(s_dst):
                     try:
                         os.symlink(s_src, s_dst)
-                        print(f'  [SKILL] Lié avec succès : {item}')
+                        logs.append(f'  [SKILL] Lié avec succès : {item}')
                     except Exception:
                         shutil.copytree(s_src, s_dst, dirs_exist_ok=True)
 
@@ -1303,7 +1400,7 @@ for r in repos:
         for prompt_name in ['instructions.md', 'prompt.txt', 'system_prompt.md', 'powers.md']:
             p_file = os.path.join(target_dir, prompt_name)
             if os.path.exists(p_file):
-                print(f'  [DOC] Document de capacités trouvé : {p_file}')
+                logs.append(f'  [DOC] Document de capacités trouvé : {p_file}')
 
         # 3. Standardisation arborescence Wiki pour la mémoire persistante d agent
         if 'wiki' in rel_path.lower() or 'memory' in rel_path.lower():
@@ -1317,6 +1414,14 @@ for r in repos:
             if not os.path.exists(agent_mem):
                 with open(agent_mem, 'w', encoding='utf-8') as f_mem:
                     f_mem.write(f'# Memoire de l agent {agent_name}\n\nHistorique, preferences et apprentissages continus.\n')
+    return '\n'.join(logs)
+
+valid_repos = [r for r in repos if r.get('url')]
+if valid_repos:
+    with ThreadPoolExecutor(max_workers=min(4, len(valid_repos))) as pool:
+        for out in pool.map(sync_repo, valid_repos):
+            if out:
+                print(out)
 "
 fi
 
@@ -1324,30 +1429,64 @@ if [ -n "$AGENT_SKILLS" ]; then
   TS_SKILL=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   echo "[$TS_SKILL] [SKILLS_INIT] 🧩 Import des skills spécifiés ($AGENT_SKILLS)..."
   mkdir -p ~/.agents/skills ~/.config/opencode/skills
-  export NPM_CONFIG_UPDATE_NOTIFIER=false
-  for skill in $AGENT_SKILLS; do
-    case "$skill" in
-      findskill|find-skills)
-        target_skill="vercel-labs/skills@find-skills"
-        skill_dir_name="find-skills"
-        ;;
-      *)
-        target_skill="$skill"
-        skill_dir_name="${skill##*@}"
-        skill_dir_name="${skill_dir_name##*/}"
-        ;;
-    esac
-    if [ -d "$HOME/.agents/skills/$skill_dir_name" ] || [ -d "$HOME/.config/opencode/skills/$skill_dir_name" ]; then
-      echo "[$TS_SKILL] [SKILLS_CACHE] ✅ Skill '$skill_dir_name' déjà présent dans l'image"
-    else
-      echo "[$TS_SKILL] [SKILLS_INSTALL] Installation du skill via skills.sh : $target_skill"
-      if command -v skills >/dev/null 2>&1; then
-        skills add "$target_skill" -y -g -a antigravity -a gemini-cli -a opencode 2>&1 || skills add "$target_skill" -y -a antigravity -a gemini-cli -a opencode 2>&1 || echo "⚠️ Avertissement : échec de l'import du skill $target_skill"
-      else
-        npx -y skills add "$target_skill" -y -g -a antigravity -a gemini-cli -a opencode 2>&1 || npx -y skills add "$target_skill" -y -a antigravity -a gemini-cli -a opencode 2>&1 || echo "⚠️ Avertissement : échec de l'import du skill $target_skill"
-      fi
-    fi
-  done
+  python3 -c "
+import os, shutil, subprocess
+from collections import defaultdict
+
+raw_skills = os.environ.get('AGENT_SKILLS', '').split()
+home = os.path.expanduser('~')
+agents_dir = os.path.join(home, '.agents', 'skills')
+oc_dir = os.path.join(home, '.config', 'opencode', 'skills')
+
+grouped = defaultdict(list)
+standalone = []
+cached = []
+
+for raw in raw_skills:
+    if raw in ('findskill', 'find-skills'):
+        target = 'vercel-labs/skills@find-skills'
+    else:
+        target = raw
+    dir_name = target.split('@')[-1].split('/')[-1]
+    if os.path.isdir(os.path.join(agents_dir, dir_name)) or os.path.isdir(os.path.join(oc_dir, dir_name)):
+        cached.append(dir_name)
+    elif '@' in target:
+        repo, skill_name = target.split('@', 1)
+        grouped[repo].append(skill_name)
+    else:
+        standalone.append(target)
+
+if cached:
+    print(f'[SKILLS_CACHE] ✅ Skills déjà présents dans l image ({len(cached)}): ' + ', '.join(cached))
+
+base_cmd = ['skills'] if shutil.which('skills') else ['npx', '-y', 'skills']
+env = dict(os.environ)
+env.update({
+    'NO_COLOR': '1',
+    'FORCE_COLOR': '0',
+    'CI': '1',
+    'TERM': 'dumb',
+    'NPM_CONFIG_UPDATE_NOTIFIER': 'false',
+})
+
+for repo, skill_names in grouped.items():
+    cmd = base_cmd + ['add', repo, '-y', '-g', '-a', 'antigravity', '-a', 'opencode']
+    for s in skill_names:
+        cmd.extend(['-s', s])
+    print(f'[SKILLS_INSTALL] Installation groupée depuis {repo} : ' + ', '.join(skill_names))
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or '').strip()
+        print(f'⚠️ Avertissement : échec de l import groupé depuis {repo}: {err_msg}')
+
+for target in standalone:
+    cmd = base_cmd + ['add', target, '-y', '-g', '-a', 'antigravity', '-a', 'opencode']
+    print(f'[SKILLS_INSTALL] Installation du skill : {target}')
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or '').strip()
+        print(f'⚠️ Avertissement : échec de l import du skill {target}: {err_msg}')
+"
 fi
 
 # Injection des instructions / systemPrompt pour les agents Antigravity CLI
@@ -1378,7 +1517,10 @@ if prompt:
 " 2>/dev/null || true
 fi
 
+SEC_EXEC=$(date +%s)
+BOOTSTRAP_DURATION=$((SEC_EXEC - SEC_START))
 TS_RUN=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+echo "[$TS_RUN] [BOOTSTRAP_PERF] ⏱️ Bootstrap terminé en ${BOOTSTRAP_DURATION}s"
 if [ "$AGENT_ENGINE" = "antigravity" ] || [ "$AGENT_ENGINE" = "agy" ] || [ "$AGENT_ENGINE" = "google" ] || echo "${AGENT_NAME:-}" | grep -qiE "antigravity|google"; then
   echo "[$TS_RUN] [AGENT_EXEC] Execution d'Antigravity CLI (agy)..."
   cd "$HOME/workspace"
@@ -1621,40 +1763,6 @@ exit $EXIT_CODE
 "#.trim()
     .replace("__ENV_AUDIT__", ENV_AUDIT_SCRIPT.trim())
     .replace("__GIT_PUSH_CHECK_PYTHON__", GIT_PUSH_CHECK_PYTHON)
-                        ],
-                        "securityContext": {
-                            "runAsNonRoot": true,
-                            "runAsUser": 1000,
-                            "allowPrivilegeEscalation": false
-                        },
-                        "env": env_list,
-                        "envFrom": env_from,
-                        "volumeMounts": volume_mounts
-                    }],
-                    "volumes": volumes
-                }
-            }
-        }
-    }))
-    .unwrap();
-
-    jobs.create(&Default::default(), &job_manifest).await?;
-    info!(
-        "[ACTION] 🚀 Pilotage K8s: Job '{}' créé avec succès pour l'agent '{}' (modèle: '{}', namespace: '{}', canal: '{}')",
-        job_id, agent_name, model, ns, channel
-    );
-
-    // Record spawn in metrics store
-    metrics
-        .record_agent_spawn(&job_id, agent_name, &model, channel, prompt)
-        .await;
-    if effective_issue.is_some() {
-        metrics
-            .set_execution_context(&job_id, effective_issue, None)
-            .await;
-    }
-
-    Ok(job_id)
 }
 
 pub fn extract_job_issue_context(job: &Job, prompt: &str) -> Option<crate::metrics::IssueContext> {
@@ -3713,6 +3821,71 @@ Erreur réseau lors de l'appel MCP.\n\
             select_pod_log_container(&pod_fallback).as_deref(),
             Some("runner")
         );
+    }
+
+    #[test]
+    fn test_build_agent_resources_defaults_to_burstable_qos() {
+        let res = build_agent_resources(None);
+        assert_eq!(res["requests"]["cpu"], "250m");
+        assert_eq!(res["requests"]["memory"], "512Mi");
+        assert_eq!(res["limits"]["cpu"], "2000m");
+        assert_eq!(res["limits"]["memory"], "4Gi");
+        assert_ne!(res["requests"]["cpu"], res["limits"]["cpu"]);
+        assert_ne!(res["requests"]["memory"], res["limits"]["memory"]);
+    }
+
+    #[test]
+    fn test_build_agent_resources_respects_config_overrides() {
+        let cfg: AgentConfigMapData = serde_json::from_str(
+            r#"{
+                "name": "agent-heavy",
+                "resources": {
+                    "cpu_request": "500m",
+                    "memory_request": "1Gi",
+                    "cpu_limit": "4000m",
+                    "memory_limit": "8Gi"
+                }
+            }"#,
+        )
+        .unwrap();
+        let res = build_agent_resources(Some(&cfg));
+        assert_eq!(res["requests"]["cpu"], "500m");
+        assert_eq!(res["requests"]["memory"], "1Gi");
+        assert_eq!(res["limits"]["cpu"], "4000m");
+        assert_eq!(res["limits"]["memory"], "8Gi");
+    }
+
+    #[test]
+    fn test_bootstrap_script_optimizations_and_observability() {
+        let script = build_agent_bootstrap_script();
+
+        // 1. PATH must include /usr/local/bin before checking command -v for pre-baked CLIs
+        let path_export_pos = script
+            .find(r#"export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH""#)
+            .expect("PATH export with /usr/local/bin must exist");
+        let agy_check_pos = script
+            .find("command -v agy")
+            .expect("agy command check must exist");
+        assert!(
+            path_export_pos < agy_check_pos,
+            "PATH must be exported before checking pre-baked CLIs"
+        );
+
+        // 2. Shallow single-branch parallel git clone, no --no-single-branch
+        assert!(script.contains("'--depth', '1'"));
+        assert!(script.contains("'--single-branch'"));
+        assert!(script.contains("ThreadPoolExecutor"));
+        assert!(!script.contains("--no-single-branch"));
+
+        // 3. Grouped skills install targeting antigravity & opencode only, with ANSI suppressed
+        assert!(script.contains("NO_COLOR"));
+        assert!(script.contains("FORCE_COLOR"));
+        assert!(script.contains("-a', 'antigravity'") || script.contains("-a antigravity"));
+        assert!(script.contains("-a', 'opencode'") || script.contains("-a opencode"));
+        assert!(!script.contains("gemini-cli"));
+
+        // 4. Bootstrap duration telemetry
+        assert!(script.contains("[BOOTSTRAP_PERF]"));
     }
 
     #[test]
