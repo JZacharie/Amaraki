@@ -20,6 +20,7 @@ mod k8s;
 mod metrics;
 mod mnemosyne;
 mod otel;
+mod quota;
 mod routes;
 mod slack;
 mod tts;
@@ -156,6 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let slack_notifier = Arc::new(SlackNotifier::new());
     let gatekeeper = Arc::new(GatekeeperStore::new());
     let gradium_tts = Arc::new(GradiumTts::new());
+    let quota_client = Arc::new(quota::AntigravityQuotaClient::from_env());
     let agent_registry = Arc::new(routes::agents::AgentRegistry::new());
     let mnemosyne_client = Arc::new(mnemosyne::MnemosyneClient::new());
     let workflow_store = Arc::new(WorkflowStore::new(Some(mnemosyne_client.clone())));
@@ -226,6 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent_runner_image: agent_runner_image.clone(),
         slack_notifier: slack_notifier.clone(),
         gradium_tts: gradium_tts.clone(),
+        quota_client: quota_client.clone(),
     });
 
     // Tâche d'arrière-plan : synchronisation périodique des Jobs Kubernetes et statut
@@ -311,6 +314,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/auth/login", post(web::login_handler))
         .route("/metrics", get(web::prometheus_metrics_handler))
         .route("/api/reports", get(web::agent_reports_handler))
+        .route(
+            "/api/quota/antigravity",
+            get(web::antigravity_quota_handler),
+        )
         .route(
             "/api/v1/openapi.json",
             get(routes::trigger::openapi_handler),

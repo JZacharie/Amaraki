@@ -232,6 +232,34 @@ pub async fn access_log_middleware(
     response
 }
 
+/// Checks whether a request originates from cluster-local traffic or carries valid auth
+/// (session cookie, Bearer token/API key, or HTTP Basic credentials).
+pub async fn is_cluster_local_or_authed(auth: &AuthConfig, headers: &HeaderMap) -> bool {
+    if extract_client_ip(headers) == "cluster-local" {
+        return true;
+    }
+
+    if let Some(token) = extract_session_cookie(headers) {
+        if auth.validate_token(&token).await.is_some() {
+            return true;
+        }
+    }
+
+    if let Some(token) = extract_bearer_token(headers) {
+        if auth.validate_api_key(&token) || auth.validate_token(&token).await.is_some() {
+            return true;
+        }
+    }
+
+    if let Some((user, pass)) = extract_basic_auth(headers) {
+        if auth.validate_credentials(&user, &pass) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Middleware to enforce authentication on protected routes
 pub async fn require_auth_middleware(
     auth: Arc<AuthConfig>,
