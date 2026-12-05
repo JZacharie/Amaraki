@@ -222,9 +222,9 @@ impl AntigravityQuotaClient {
         let start_24h_us = now_us - 24 * 3600 * 1_000_000;
         let checked_at = now.to_rfc3339();
 
-        let sql_usage = "SELECT user, COUNT(*) AS calls, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens FROM antigravity_llm_usage WHERE event = 'post_invocation' GROUP BY user";
-        let sql_events_429 = "SELECT user, COUNT(*) AS rate_limit_errors FROM antigravity_events WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY user";
-        let sql_tools_429 = "SELECT user, COUNT(*) AS rate_limit_errors FROM antigravity_tool_calls WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY user";
+        let sql_usage = r#"SELECT "user", COUNT(*) AS calls, COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens FROM antigravity_llm_usage WHERE event = 'post_invocation' GROUP BY "user""#;
+        let sql_events_429 = r#"SELECT "user", COUNT(*) AS rate_limit_errors FROM antigravity_events WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY "user""#;
+        let sql_tools_429 = r#"SELECT "user", COUNT(*) AS rate_limit_errors FROM antigravity_tool_calls WHERE (error LIKE '%429%' OR LOWER(error) LIKE '%resource_exhausted%' OR LOWER(error) LIKE '%rate_limit%' OR LOWER(error) LIKE '%quota%') GROUP BY "user""#;
 
         let (res_5h, res_24h, res_events_429, res_tools_429) = tokio::join!(
             self.query_sql(sql_usage, start_5h_us, now_us),
