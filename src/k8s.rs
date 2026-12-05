@@ -1542,6 +1542,7 @@ if [ "$AGENT_ENGINE" = "antigravity" ] || [ "$AGENT_ENGINE" = "agy" ] || [ "$AGE
     target_acc="$1"
     export AGY_ACCOUNT="$target_acc"
     AUTH_ROOT="/mnt/antigravity-auth/$target_acc"
+    rm -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" "$HOME/.config/antigravity/credential-user-scope" 2>/dev/null || true
     if [ -d "$AUTH_ROOT/antigravity-cli" ] || [ -d "$AUTH_ROOT/keyrings" ]; then
       echo "[$TS_RUN] [AGY_AUTH] 🔑 Session Google OAuth détectée pour $target_acc sur PVC."
       if [ -d "$AUTH_ROOT/antigravity-cli" ]; then
@@ -1583,11 +1584,78 @@ for path_str in ['~/.gemini/antigravity-cli/settings.json', '~/.config/antigravi
   }
 
   run_agy_once() {
-    if [ -n "$AGENT_MODEL" ]; then
-      agy --dangerously-skip-permissions --model "$AGENT_MODEL" -p "$USER_PROMPT"
+    model_to_use="${EFFECTIVE_MODEL:-$AGENT_MODEL}"
+    if [ -n "$model_to_use" ]; then
+      agy --dangerously-skip-permissions --model "$model_to_use" -p "$USER_PROMPT"
     else
       agy --dangerously-skip-permissions -p "$USER_PROMPT"
     fi
+  }
+
+  find_sonnet_model() {
+    python3 -c "
+import os, subprocess
+override = os.environ.get('ANTIGRAVITY_SONNET_MODEL', '').strip()
+try:
+    res = subprocess.run(['agy', 'models'], capture_output=True, text=True, timeout=10)
+    lines = (res.stdout or '') + '\n' + (res.stderr or '')
+    for line in lines.splitlines():
+        if 'sonnet' in line.lower():
+            parts = line.split('\t')
+            print(parts[0].strip())
+            raise SystemExit(0)
+except Exception:
+    pass
+if override:
+    print(override)
+" 2>/dev/null || true
+  }
+
+  resolve_agy_model_for_account() {
+    python3 -c "
+import json, os, subprocess
+req_model = os.environ.get('AGENT_MODEL', '').strip()
+sonnet_override = os.environ.get('ANTIGRAVITY_SONNET_MODEL', '').strip()
+
+gemini_exhausted = False
+sonnet_exhausted = False
+has_sonnet_group = False
+try:
+    res = subprocess.run(['agy', 'usage', '--json'], capture_output=True, text=True, timeout=12)
+    data = json.loads(res.stdout or '{}')
+    groups = data.get('command', {}).get('data', {}).get('groups', [])
+    for g in groups:
+        gname = (g.get('name') or '').lower()
+        buckets = g.get('buckets') or []
+        exhausted = any((b.get('remaining_fraction') is not None and float(b.get('remaining_fraction')) <= 0.0) for b in buckets)
+        if 'gemini' in gname:
+            gemini_exhausted = exhausted
+        elif 'sonnet' in gname or 'claude' in gname:
+            has_sonnet_group = True
+            sonnet_exhausted = exhausted
+except Exception:
+    pass
+
+wants_gemini = (not req_model) or ('gemini' in req_model.lower())
+if wants_gemini and gemini_exhausted:
+    sonnet_id = ''
+    try:
+        mres = subprocess.run(['agy', 'models'], capture_output=True, text=True, timeout=10)
+        for line in ((mres.stdout or '') + '\n' + (mres.stderr or '')).splitlines():
+            if 'sonnet' in line.lower():
+                sonnet_id = line.split('\t')[0].strip()
+                break
+    except Exception:
+        pass
+    if not sonnet_id:
+        sonnet_id = sonnet_override
+    if sonnet_id and (not has_sonnet_group or not sonnet_exhausted):
+        print('USE_SONNET:' + sonnet_id)
+    else:
+        print('ACCOUNT_EXHAUSTED')
+else:
+    print('USE_REQUESTED')
+" 2>/dev/null || echo "USE_REQUESTED"
   }
 
   exec_agy_with_stream() {
@@ -1660,49 +1728,81 @@ poll_once()
     wait "$WATCHER_PID" 2>/dev/null || true
   }
 
-  echo "[$TS_RUN] [AGENT_EXEC] Démarrage Antigravity avec le compte principal : $PRIMARY_ACC"
-  apply_agy_account "$PRIMARY_ACC"
-
   TMP_LOG="/tmp/agy_run_$$.log"
   STATUS_FILE="/tmp/agy_status_$$"
-  exec_agy_with_stream
-
+  DEFAULT_BACKUP_CSV="joseph.zacharie@gmail.com,ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org"
+  ALL_CANDIDATES="$PRIMARY_ACC,$FALLBACK_ACC,${ANTIGRAVITY_BACKUP_ACCOUNTS:-${ANTIGRAVITY_ACCOUNTS:-$DEFAULT_BACKUP_CSV}}"
+  TRIED_ACCS=","
+  EXIT_CODE=1
   IS_SATURATED=0
-  if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded" "$TMP_LOG" 2>/dev/null; then
-    IS_SATURATED=1
-  fi
+  ATTEMPT_NUM=0
+  OLD_IFS="$IFS"
+  IFS=','
+  for CAND_ACC in $ALL_CANDIDATES; do
+    CAND_ACC=$(printf '%s' "$CAND_ACC" | tr -d '[:space:]')
+    [ -z "$CAND_ACC" ] && continue
+    case "$TRIED_ACCS" in
+      *",$CAND_ACC,"*) continue ;;
+    esac
+    TRIED_ACCS="${TRIED_ACCS}${CAND_ACC},"
+    if [ "$ATTEMPT_NUM" -gt 0 ] && [ "$CAND_ACC" != "$FALLBACK_ACC" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/antigravity-cli" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/keyrings" ]; then
+      continue
+    fi
+    ATTEMPT_NUM=$((ATTEMPT_NUM + 1))
+    TS_ATTEMPT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    if [ "$ATTEMPT_NUM" -eq 1 ]; then
+      echo "[$TS_ATTEMPT] [AGENT_EXEC] Démarrage Antigravity avec le compte principal : $CAND_ACC"
+    else
+      echo "🔄 [$TS_ATTEMPT] [AGY_FALLBACK] Bascule automatique vers le compte de secours : $CAND_ACC"
+    fi
+    apply_agy_account "$CAND_ACC"
 
-  if [ "$EXIT_CODE" -ne 0 ] || [ "$IS_SATURATED" -eq 1 ]; then
-    DEFAULT_BACKUP_CSV="joseph.zacharie@gmail.com,ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org"
-    BACKUP_CANDIDATES="${ANTIGRAVITY_BACKUP_ACCOUNTS:-${ANTIGRAVITY_ACCOUNTS:-$FALLBACK_ACC,$DEFAULT_BACKUP_CSV}}"
-    TRIED_ACCS=",$PRIMARY_ACC,"
-    OLD_IFS="$IFS"
-    IFS=','
-    for CAND_ACC in $BACKUP_CANDIDATES; do
-      CAND_ACC=$(printf '%s' "$CAND_ACC" | tr -d '[:space:]')
-      [ -z "$CAND_ACC" ] && continue
-      case "$TRIED_ACCS" in
-        *",$CAND_ACC,"*) continue ;;
-      esac
-      TRIED_ACCS="${TRIED_ACCS}${CAND_ACC},"
-      if [ "$CAND_ACC" != "$FALLBACK_ACC" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/antigravity-cli" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/keyrings" ]; then
-        continue
+    MODEL_DECISION=$(resolve_agy_model_for_account)
+    if [ "$MODEL_DECISION" = "ACCOUNT_EXHAUSTED" ]; then
+      echo "⚠️ [$TS_ATTEMPT] [AGY_QUOTA] Compte $CAND_ACC épuisé (Gemini=0%, Sonnet indisponible/0%), passage au suivant."
+      continue
+    fi
+
+    EFFECTIVE_MODEL="$AGENT_MODEL"
+    TRIED_SONNET=0
+    case "$MODEL_DECISION" in
+      USE_SONNET:*)
+        EFFECTIVE_MODEL="${MODEL_DECISION#USE_SONNET:}"
+        TRIED_SONNET=1
+        echo "🔄 [$TS_ATTEMPT] [AGY_MODEL_FALLBACK] Profil Gemini consommé sur $CAND_ACC → bascule sur le profil Sonnet : $EFFECTIVE_MODEL"
+        ;;
+    esac
+
+    exec_agy_with_stream
+    IS_SATURATED=0
+    if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded|weekly limit" "$TMP_LOG" 2>/dev/null; then
+      IS_SATURATED=1
+    fi
+    if [ "$EXIT_CODE" -eq 0 ] && [ "$IS_SATURATED" -eq 0 ]; then
+      break
+    fi
+
+    if [ "$TRIED_SONNET" -eq 0 ]; then
+      SONNET_MODEL=$(find_sonnet_model)
+      if [ -n "$SONNET_MODEL" ] && [ "$SONNET_MODEL" != "$EFFECTIVE_MODEL" ]; then
+        TS_MODEL=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+        echo "🔄 [$TS_MODEL] [AGY_MODEL_FALLBACK] Saturation/échec Gemini sur $CAND_ACC → bascule sur le profil Sonnet : $SONNET_MODEL"
+        EFFECTIVE_MODEL="$SONNET_MODEL"
+        exec_agy_with_stream
+        IS_SATURATED=0
+        if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded|weekly limit" "$TMP_LOG" 2>/dev/null; then
+          IS_SATURATED=1
+        fi
+        if [ "$EXIT_CODE" -eq 0 ] && [ "$IS_SATURATED" -eq 0 ]; then
+          break
+        fi
       fi
-      TS_FALLBACK=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-      echo "⚠️ [$TS_FALLBACK] [AGY_FALLBACK] Détection de saturation ou échec (exit code: $EXIT_CODE, saturé: $IS_SATURATED)."
-      echo "🔄 [$TS_FALLBACK] [AGY_FALLBACK] Bascule automatique vers le compte de secours : $CAND_ACC"
-      apply_agy_account "$CAND_ACC"
-      exec_agy_with_stream
-      IS_SATURATED=0
-      if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded" "$TMP_LOG" 2>/dev/null; then
-        IS_SATURATED=1
-      fi
-      if [ "$EXIT_CODE" -eq 0 ] && [ "$IS_SATURATED" -eq 0 ]; then
-        break
-      fi
-    done
-    IFS="$OLD_IFS"
-  fi
+    fi
+
+    TS_FALLBACK=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    echo "⚠️ [$TS_FALLBACK] [AGY_FALLBACK] Détection de saturation ou échec avec $CAND_ACC (exit code: $EXIT_CODE, saturé: $IS_SATURATED)."
+  done
+  IFS="$OLD_IFS"
   rm -f "$TMP_LOG"
 else
   echo "[$TS_RUN] [AGENT_EXEC] Execution d'OpenCode..."
@@ -3866,6 +3966,18 @@ Erreur réseau lors de l'appel MCP.\n\
         assert_eq!(res["limits"]["memory"], "4Gi");
         assert_ne!(res["requests"]["cpu"], res["limits"]["cpu"]);
         assert_ne!(res["requests"]["memory"], res["limits"]["memory"]);
+    }
+
+    #[test]
+    fn test_bootstrap_script_supports_multi_account_and_sonnet_fallback() {
+        let script = build_agent_bootstrap_script();
+        assert!(script.contains("ai1@zacharie.org"));
+        assert!(script.contains("ai7@zacharie.org"));
+        assert!(script.contains("agy', 'usage', '--json'") || script.contains("agy usage --json"));
+        assert!(script.contains("resolve_agy_model_for_account"));
+        assert!(script.contains("find_sonnet_model"));
+        assert!(script.contains("AGY_MODEL_FALLBACK"));
+        assert!(script.contains("ACCOUNT_EXHAUSTED"));
     }
 
     #[test]
