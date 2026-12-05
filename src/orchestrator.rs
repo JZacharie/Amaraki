@@ -901,6 +901,7 @@ mod tests {
             window_5h: sample_window(primary_remaining, 5_000_000),
             window_24h: sample_window(20_000_000, 20_000_000),
             recent_429_errors: primary_429,
+            google_quota: None,
         }];
 
         let mut recommended = Some("primary@example.com".to_string());
@@ -921,6 +922,7 @@ mod tests {
                 window_5h: sample_window(fb_rem, 5_000_000),
                 window_24h: sample_window(20_000_000, 20_000_000),
                 recent_429_errors: 0,
+                google_quota: None,
             });
             if primary_429 > 0 {
                 recommended = Some("fallback@example.com".to_string());
