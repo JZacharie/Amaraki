@@ -250,6 +250,15 @@ pub async fn discover_all_agents(
                     config.git_repos,
                 )
                 .await;
+            metrics
+                .set_agent_runtime_metadata(
+                    &agent_name,
+                    config.engine,
+                    config.thinking,
+                    config.service_account,
+                    config.active_deadline_seconds,
+                )
+                .await;
             count += 1;
         }
     }
