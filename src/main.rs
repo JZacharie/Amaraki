@@ -974,7 +974,17 @@ async fn process_agent_request(
             return Ok(());
         }
 
-        match k8s::spawn_agent_job_with_context(
+        let handoff_ctx = if let Some(ref wf_id) = workflow_id {
+            state
+                .workflows
+                .get(wf_id)
+                .await
+                .map(|wf| routes::workflows::build_job_handoff_context(&wf))
+        } else {
+            None
+        };
+
+        match k8s::spawn_agent_job_with_handoff(
             client,
             &state.namespace,
             &state.agent_runner_image,
@@ -984,6 +994,7 @@ async fn process_agent_request(
             &thread_id,
             &state.metrics,
             aidlc_state_md.as_deref(),
+            handoff_ctx.as_ref(),
         )
         .await
         {

@@ -4,7 +4,8 @@ use crate::mnemosyne::MnemosyneClient;
 use crate::slack::SlackNotifier;
 use crate::tts::GradiumTts;
 use crate::workflow::{
-    CreateWorkflowInput, GateDecision, Workflow, WorkflowPhase, WorkflowStatus, WorkflowStore,
+    CreateWorkflowInput, GateDecision, HandoffInput, Workflow, WorkflowPhase, WorkflowStatus,
+    WorkflowStore,
 };
 use axum::{
     extract::{Path, State},
@@ -70,6 +71,36 @@ pub struct AdvanceBoltRequest {
     pub skip_hitl: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct HandoffWorkflowRequest {
+    pub target_agent: String,
+    #[serde(default)]
+    pub target_phase: Option<WorkflowPhase>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub resolved_questions: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub architecture_plan: Option<String>,
+    #[serde(default)]
+    pub artifacts: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub skip_hitl: bool,
+}
+
+pub fn build_job_handoff_context(wf: &Workflow) -> k8s::JobHandoffContext {
+    let workflow_context_json = serde_json::to_string(&wf.workflow_context).ok();
+    k8s::JobHandoffContext {
+        workflow_id: wf.id.clone(),
+        depth: wf.workflow_context.handoff_depth,
+        max_depth: wf.workflow_context.max_depth,
+        visited_agents: wf.workflow_context.visited_agents.clone(),
+        workflow_context_json,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkflowListResponse {
     pub total: usize,
@@ -87,6 +118,10 @@ pub fn router(state: Arc<WorkflowApiState>) -> Router {
         )
         .route("/api/v1/workflows/:id/gate", post(resolve_gate_handler))
         .route("/api/v1/workflows/:id/advance", post(advance_bolt_handler))
+        .route(
+            "/api/v1/workflows/:id/handoff",
+            post(handoff_workflow_handler),
+        )
         .with_state(state)
 }
 
@@ -246,7 +281,8 @@ pub async fn resolve_gate_handler(
         Ok(mut wf) => {
             if decision == GateDecision::Approve && wf.status == WorkflowStatus::Active {
                 if let Some(ref client) = state.k8s_client {
-                    match k8s::spawn_agent_job_with_context(
+                    let handoff_ctx = build_job_handoff_context(&wf);
+                    match k8s::spawn_agent_job_with_handoff(
                         client,
                         &state.namespace,
                         &state.agent_runner_image,
@@ -256,6 +292,7 @@ pub async fn resolve_gate_handler(
                         &wf.thread_ts,
                         &state.metrics,
                         Some(&wf.state_markdown),
+                        Some(&handoff_ctx),
                     )
                     .await
                     {
@@ -315,6 +352,90 @@ pub async fn advance_bolt_handler(
         Err(msg) => {
             let status = if msg.contains("introuvable") {
                 StatusCode::NOT_FOUND
+            } else {
+                StatusCode::CONFLICT
+            };
+            (status, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+pub async fn handoff_workflow_handler(
+    State(state): State<Arc<WorkflowApiState>>,
+    Path(id): Path<String>,
+    Json(payload): Json<HandoffWorkflowRequest>,
+) -> Response {
+    let input = HandoffInput {
+        target_agent: payload.target_agent,
+        target_phase: payload.target_phase,
+        reason: payload.reason,
+        resolved_questions: payload.resolved_questions,
+        decisions: payload.decisions,
+        architecture_plan: payload.architecture_plan,
+        artifacts: payload.artifacts,
+        skip_hitl: payload.skip_hitl,
+    };
+
+    match state.store.request_handoff(&id, input).await {
+        Ok(mut wf) => {
+            if wf.status == WorkflowStatus::Active {
+                if let Some(ref client) = state.k8s_client {
+                    let handoff_ctx = build_job_handoff_context(&wf);
+                    match k8s::spawn_agent_job_with_handoff(
+                        client,
+                        &state.namespace,
+                        &state.agent_runner_image,
+                        &wf.agent_name,
+                        &wf.instruction,
+                        &wf.channel,
+                        &wf.thread_ts,
+                        &state.metrics,
+                        Some(&wf.state_markdown),
+                        Some(&handoff_ctx),
+                    )
+                    .await
+                    {
+                        Ok(job_id) => {
+                            if let Ok(updated) = state
+                                .store
+                                .attach_job_to_current_bolt(&wf.id, &job_id)
+                                .await
+                            {
+                                wf = updated;
+                            }
+                            k8s::spawn_job_report_watcher(
+                                client.clone(),
+                                state.namespace.clone(),
+                                job_id,
+                                wf.agent_name.clone(),
+                                wf.channel.clone(),
+                                Some(wf.thread_ts.clone()),
+                                state.slack_notifier.clone(),
+                                state.gradium_tts.clone(),
+                                state.metrics.clone(),
+                            );
+                        }
+                        Err(e) => {
+                            error!(
+                                "[WORKFLOW] 💥 Erreur spawn K8s job lors du handoff '{}': {}",
+                                wf.id, e
+                            );
+                        }
+                    }
+                }
+            }
+            let code = if wf.status == WorkflowStatus::AwaitingHitl {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (code, Json(wf)).into_response()
+        }
+        Err(msg) => {
+            let status = if msg.contains("introuvable") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("requis") {
+                StatusCode::BAD_REQUEST
             } else {
                 StatusCode::CONFLICT
             };
@@ -435,6 +556,95 @@ mod tests {
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list_json: serde_json::Value = list_resp.json().await.unwrap();
         assert_eq!(list_json["total"], 1);
+
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[tokio::test]
+    async fn test_workflows_api_inception_to_construction_handoff_and_bounds() {
+        let state_path = std::env::temp_dir().join(format!(
+            "amaraki-wf-handoff-api-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let base_url =
+            spawn_workflow_test_app(state_path.clone(), "http://127.0.0.1:1".into()).await;
+        let client = reqwest::Client::new();
+
+        // Create workflow starting in Inception (single Inception bolt first)
+        let create_resp = client
+            .post(format!("{}/api/v1/workflows", base_url))
+            .bearer_auth("wf-test-key")
+            .json(&serde_json::json!({
+                "instruction": "Cadrer puis construire le nouveau module",
+                "agent": "architect-inception",
+                "bolts": [
+                    { "title": "Inception", "description": "Cadrage", "phase": "inception" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: Workflow = create_resp.json().await.unwrap();
+        assert_eq!(created.phase, WorkflowPhase::Inception);
+        assert_eq!(created.agent_name, "architect-inception");
+
+        // Request handoff Inception -> Construction (triggers HITL gate -> 202 Accepted)
+        let handoff_resp = client
+            .post(format!(
+                "{}/api/v1/workflows/{}/handoff",
+                base_url, created.id
+            ))
+            .bearer_auth("wf-test-key")
+            .json(&serde_json::json!({
+                "target_agent": "builder-construction",
+                "target_phase": "construction",
+                "reason": "Cadrage terminé, passage en Construction",
+                "resolved_questions": ["Q1: API REST ou gRPC ? REST"],
+                "decisions": ["D1: Handoffs bornés à 3 sauts"],
+                "architecture_plan": "Small Mob Broad Agents"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(handoff_resp.status(), StatusCode::ACCEPTED);
+        let paused: Workflow = handoff_resp.json().await.unwrap();
+        assert_eq!(paused.status, WorkflowStatus::AwaitingHitl);
+
+        // Approve gate -> transitions to builder-construction in Construction with shared context
+        let gate_resp = client
+            .post(format!("{}/api/v1/workflows/{}/gate", base_url, created.id))
+            .bearer_auth("wf-test-key")
+            .json(&serde_json::json!({ "decision": "approve" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gate_resp.status(), StatusCode::OK);
+        let resumed: Workflow = gate_resp.json().await.unwrap();
+        assert_eq!(resumed.status, WorkflowStatus::Active);
+        assert_eq!(resumed.phase, WorkflowPhase::Construction);
+        assert_eq!(resumed.agent_name, "builder-construction");
+        assert_eq!(resumed.workflow_context.handoff_depth, 1);
+        assert_eq!(
+            resumed.workflow_context.architecture_plan.as_deref(),
+            Some("Small Mob Broad Agents")
+        );
+
+        // Cycle attempt back to architect-inception -> 409 Conflict
+        let cycle_resp = client
+            .post(format!(
+                "{}/api/v1/workflows/{}/handoff",
+                base_url, created.id
+            ))
+            .bearer_auth("wf-test-key")
+            .json(&serde_json::json!({
+                "target_agent": "architect-inception",
+                "skip_hitl": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cycle_resp.status(), StatusCode::CONFLICT);
 
         let _ = std::fs::remove_file(&state_path);
     }

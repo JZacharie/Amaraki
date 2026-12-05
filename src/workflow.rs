@@ -90,12 +90,84 @@ pub struct Bolt {
     pub output_summary: Option<String>,
 }
 
+pub const DEFAULT_MAX_HANDOFF_DEPTH: u32 = 3;
+
+fn default_max_handoff_depth() -> u32 {
+    DEFAULT_MAX_HANDOFF_DEPTH
+}
+
+/// Trace of a single bounded agent-to-agent handoff within an AI-DLC workflow.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffRecord {
+    pub from_agent: String,
+    pub to_agent: String,
+    pub from_phase: WorkflowPhase,
+    pub to_phase: WorkflowPhase,
+    pub depth: u32,
+    pub reason: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Shared AI-DLC workflow context passed across phases and K8s Jobs via Mnemosyne.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowContext {
+    #[serde(default)]
+    pub resolved_questions: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub architecture_plan: Option<String>,
+    #[serde(default)]
+    pub artifacts: HashMap<String, String>,
+    #[serde(default)]
+    pub handoff_history: Vec<HandoffRecord>,
+    #[serde(default)]
+    pub visited_agents: Vec<String>,
+    #[serde(default)]
+    pub handoff_depth: u32,
+    #[serde(default = "default_max_handoff_depth")]
+    pub max_depth: u32,
+}
+
+impl Default for WorkflowContext {
+    fn default() -> Self {
+        Self {
+            resolved_questions: Vec::new(),
+            decisions: Vec::new(),
+            architecture_plan: None,
+            artifacts: HashMap::new(),
+            handoff_history: Vec::new(),
+            visited_agents: Vec::new(),
+            handoff_depth: 0,
+            max_depth: DEFAULT_MAX_HANDOFF_DEPTH,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct HandoffInput {
+    pub target_agent: String,
+    pub target_phase: Option<WorkflowPhase>,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub resolved_questions: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    pub architecture_plan: Option<String>,
+    #[serde(default)]
+    pub artifacts: HashMap<String, String>,
+    #[serde(default)]
+    pub skip_hitl: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HitlGateContext {
     pub gate_id: String,
     pub reason: String,
     pub sensitivity_level: String,
     pub target_phase: WorkflowPhase,
+    #[serde(default)]
+    pub target_agent: Option<String>,
     pub action_summary: String,
     pub requested_at: DateTime<Utc>,
     pub resolved_at: Option<DateTime<Utc>>,
@@ -117,6 +189,8 @@ pub struct Workflow {
     pub bolts: Vec<Bolt>,
     pub current_bolt_index: usize,
     pub pending_gate: Option<HitlGateContext>,
+    #[serde(default)]
+    pub workflow_context: WorkflowContext,
     pub state_markdown: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -137,12 +211,59 @@ impl Workflow {
             self.sensitivity_level
         ));
         out.push_str(&format!(
+            "- **Handoff Depth**: `{}/{}`\n",
+            self.workflow_context.handoff_depth, self.workflow_context.max_depth
+        ));
+        if !self.workflow_context.visited_agents.is_empty() {
+            out.push_str(&format!(
+                "- **Visited Agents**: `{}`\n",
+                self.workflow_context.visited_agents.join(" -> ")
+            ));
+        }
+        out.push_str(&format!(
             "- **Updated At**: `{}`\n\n",
             self.updated_at.to_rfc3339()
         ));
 
         out.push_str("## Instruction\n\n");
         out.push_str(&format!("{}\n\n", self.instruction));
+
+        if let Some(ref plan) = self.workflow_context.architecture_plan {
+            out.push_str("## Architecture Plan\n\n");
+            out.push_str(&format!("{}\n\n", plan));
+        }
+        if !self.workflow_context.resolved_questions.is_empty() {
+            out.push_str("## Resolved Questions\n\n");
+            for q in &self.workflow_context.resolved_questions {
+                out.push_str(&format!("- {}\n", q));
+            }
+            out.push('\n');
+        }
+        if !self.workflow_context.decisions.is_empty() {
+            out.push_str("## Decisions\n\n");
+            for d in &self.workflow_context.decisions {
+                out.push_str(&format!("- {}\n", d));
+            }
+            out.push('\n');
+        }
+        if !self.workflow_context.handoff_history.is_empty() {
+            out.push_str("## Handoff History\n\n");
+            for h in &self.workflow_context.handoff_history {
+                out.push_str(&format!(
+                    "- [hop {}] `{}` (`{}`) -> `{}` (`{}`){}\n",
+                    h.depth,
+                    h.from_agent,
+                    h.from_phase.as_str(),
+                    h.to_agent,
+                    h.to_phase.as_str(),
+                    h.reason
+                        .as_deref()
+                        .map(|r| format!(" — {}", r))
+                        .unwrap_or_default()
+                ));
+            }
+            out.push('\n');
+        }
 
         if let Some(ref gate) = self.pending_gate {
             out.push_str("## Pending HITL Gate\n\n");
@@ -496,6 +617,7 @@ impl WorkflowStore {
                 reason,
                 sensitivity_level: input.sensitivity_level.clone(),
                 target_phase: WorkflowPhase::Construction,
+                target_agent: None,
                 action_summary: input.action_summary.clone(),
                 requested_at: now,
                 resolved_at: None,
@@ -532,6 +654,11 @@ impl WorkflowStore {
             1
         };
 
+        let workflow_context = WorkflowContext {
+            visited_agents: vec![input.agent_name.clone()],
+            ..Default::default()
+        };
+
         let mut wf = Workflow {
             id: id.clone(),
             session_key: input.session_key,
@@ -546,6 +673,7 @@ impl WorkflowStore {
             bolts,
             current_bolt_index,
             pending_gate,
+            workflow_context,
             state_markdown: String::new(),
             created_at: now,
             updated_at: now,
@@ -614,6 +742,14 @@ impl WorkflowStore {
         match decision {
             GateDecision::Approve => {
                 wf.status = WorkflowStatus::Active;
+                let handoff_target = wf
+                    .pending_gate
+                    .as_ref()
+                    .and_then(|g| g.target_agent.clone())
+                    .filter(|t| !t.trim().is_empty() && !t.eq_ignore_ascii_case(&wf.agent_name));
+                let handoff_reason = wf.pending_gate.as_ref().map(|g| g.reason.clone());
+                let gate_target_phase = wf.pending_gate.as_ref().map(|g| g.target_phase.clone());
+                let from_phase = wf.phase.clone();
                 if let Some(bolt) = wf.bolts.get_mut(wf.current_bolt_index) {
                     if bolt.phase == WorkflowPhase::Inception {
                         bolt.status = BoltStatus::Completed;
@@ -625,6 +761,24 @@ impl WorkflowStore {
                             next_bolt.status = BoltStatus::InProgress;
                             next_bolt.started_at = Some(now);
                             wf.phase = next_bolt.phase.clone();
+                        } else if handoff_target.is_some() {
+                            let next_phase =
+                                gate_target_phase.unwrap_or(WorkflowPhase::Construction);
+                            wf.bolts.push(Bolt {
+                                id: format!("bolt-{}-{}", wf.bolts.len() + 1, next_phase.as_str()),
+                                title: format!("Handoff {}", next_phase.as_str()),
+                                description: handoff_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "Phase suivante après handoff".to_string()),
+                                phase: next_phase.clone(),
+                                status: BoltStatus::InProgress,
+                                job_id: None,
+                                started_at: Some(now),
+                                completed_at: None,
+                                output_summary: None,
+                            });
+                            wf.current_bolt_index = wf.bolts.len() - 1;
+                            wf.phase = next_phase;
                         } else {
                             wf.phase = WorkflowPhase::Completed;
                             wf.status = WorkflowStatus::Completed;
@@ -635,6 +789,31 @@ impl WorkflowStore {
                             wf.phase = gate.target_phase.clone();
                         }
                     }
+                }
+                if let Some(target_agent) = handoff_target {
+                    let next_depth = wf.workflow_context.handoff_depth + 1;
+                    let from_agent = wf.agent_name.clone();
+                    wf.workflow_context.handoff_depth = next_depth;
+                    if !wf
+                        .workflow_context
+                        .visited_agents
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&target_agent))
+                    {
+                        wf.workflow_context
+                            .visited_agents
+                            .push(target_agent.clone());
+                    }
+                    wf.workflow_context.handoff_history.push(HandoffRecord {
+                        from_agent,
+                        to_agent: target_agent.clone(),
+                        from_phase,
+                        to_phase: wf.phase.clone(),
+                        depth: next_depth,
+                        reason: handoff_reason,
+                        timestamp: now,
+                    });
+                    wf.agent_name = target_agent;
                 }
                 wf.pending_gate = None;
             }
@@ -746,6 +925,7 @@ impl WorkflowStore {
                             reason,
                             sensitivity_level: wf.sensitivity_level.clone(),
                             target_phase: next_phase.clone(),
+                            target_agent: None,
                             action_summary: wf.bolts[wf.current_bolt_index].title.clone(),
                             requested_at: now,
                             resolved_at: None,
@@ -773,6 +953,171 @@ impl WorkflowStore {
             lock.insert(wf.id.clone(), wf.clone());
         }
         self.save_snapshot(&wf).await;
+        Ok(wf)
+    }
+
+    /// Requests a bounded, cycle-checked handoff from the current agent to `input.target_agent`
+    /// while preserving and merging `workflow_context` artifacts across AI-DLC phases.
+    pub async fn request_handoff(
+        &self,
+        workflow_id: &str,
+        input: HandoffInput,
+    ) -> Result<Workflow, String> {
+        let target_agent = input.target_agent.trim().to_string();
+        if target_agent.is_empty() {
+            return Err("Le champ 'target_agent' est requis pour un handoff".to_string());
+        }
+
+        let mut wf = {
+            let lock = self.workflows.read().await;
+            lock.get(workflow_id)
+                .cloned()
+                .ok_or_else(|| format!("Workflow '{}' introuvable", workflow_id))?
+        };
+
+        if matches!(
+            wf.status,
+            WorkflowStatus::Completed
+                | WorkflowStatus::Rejected
+                | WorkflowStatus::Aborted
+                | WorkflowStatus::Failed
+        ) {
+            return Err(format!(
+                "Handoff impossible : workflow '{}' terminé (statut: {})",
+                workflow_id,
+                wf.status.as_str()
+            ));
+        }
+        if wf.status == WorkflowStatus::AwaitingHitl {
+            return Err(format!(
+                "Handoff impossible : workflow '{}' en attente de validation HITL",
+                workflow_id
+            ));
+        }
+
+        // Enforce bounded depth (max_depth)
+        if wf.workflow_context.handoff_depth >= wf.workflow_context.max_depth {
+            return Err(format!(
+                "Profondeur maximale de handoff atteinte ({}/{}) pour workflow '{}'",
+                wf.workflow_context.handoff_depth, wf.workflow_context.max_depth, workflow_id
+            ));
+        }
+
+        // Enforce cycle detection
+        if wf
+            .workflow_context
+            .visited_agents
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&target_agent))
+        {
+            return Err(format!(
+                "Cycle de handoff détecté : l'agent '{}' a déjà participé au workflow '{}' ({})",
+                target_agent,
+                workflow_id,
+                wf.workflow_context.visited_agents.join(" -> ")
+            ));
+        }
+
+        // Merge shared workflow_context artifacts
+        for q in input.resolved_questions {
+            if !q.trim().is_empty() && !wf.workflow_context.resolved_questions.contains(&q) {
+                wf.workflow_context.resolved_questions.push(q);
+            }
+        }
+        for d in input.decisions {
+            if !d.trim().is_empty() && !wf.workflow_context.decisions.contains(&d) {
+                wf.workflow_context.decisions.push(d);
+            }
+        }
+        if let Some(plan) = input.architecture_plan {
+            if !plan.trim().is_empty() {
+                wf.workflow_context.architecture_plan = Some(plan);
+            }
+        }
+        for (k, v) in input.artifacts {
+            wf.workflow_context.artifacts.insert(k, v);
+        }
+
+        let target_phase = input
+            .target_phase
+            .unwrap_or_else(|| wf.phase.next().unwrap_or(WorkflowPhase::Construction));
+        let now = Utc::now();
+
+        // Inception -> Construction (or Operations / sensitive) requires human validation unless skipped
+        let needs_hitl = !input.skip_hitl
+            && ((wf.phase == WorkflowPhase::Inception
+                && target_phase == WorkflowPhase::Construction)
+                || should_require_hitl(&wf.sensitivity_level, &wf.instruction, &target_phase)
+                    .is_some());
+
+        if needs_hitl {
+            let reason = input.reason.clone().unwrap_or_else(|| {
+                format!(
+                    "Handoff {} -> {} ({} -> {})",
+                    wf.agent_name,
+                    target_agent,
+                    wf.phase.as_str(),
+                    target_phase.as_str()
+                )
+            });
+            if let Some(bolt) = wf.bolts.get_mut(wf.current_bolt_index) {
+                bolt.status = BoltStatus::AwaitingHitl;
+            }
+            wf.status = WorkflowStatus::AwaitingHitl;
+            wf.pending_gate = Some(HitlGateContext {
+                gate_id: format!("gate-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                reason: reason.clone(),
+                sensitivity_level: wf.sensitivity_level.clone(),
+                target_phase: target_phase.clone(),
+                target_agent: Some(target_agent),
+                action_summary: reason,
+                requested_at: now,
+                resolved_at: None,
+                decision: None,
+            });
+        } else {
+            let next_depth = wf.workflow_context.handoff_depth + 1;
+            let from_agent = wf.agent_name.clone();
+            let from_phase = wf.phase.clone();
+
+            if let Some(bolt) = wf.bolts.get_mut(wf.current_bolt_index) {
+                bolt.status = BoltStatus::Completed;
+                bolt.completed_at = Some(now);
+                bolt.output_summary = input.reason.clone();
+            }
+            if wf.current_bolt_index + 1 < wf.bolts.len() {
+                wf.current_bolt_index += 1;
+                let next_bolt = &mut wf.bolts[wf.current_bolt_index];
+                next_bolt.status = BoltStatus::InProgress;
+                next_bolt.started_at = Some(now);
+            }
+
+            wf.workflow_context.handoff_depth = next_depth;
+            wf.workflow_context
+                .visited_agents
+                .push(target_agent.clone());
+            wf.workflow_context.handoff_history.push(HandoffRecord {
+                from_agent,
+                to_agent: target_agent.clone(),
+                from_phase,
+                to_phase: target_phase.clone(),
+                depth: next_depth,
+                reason: input.reason,
+                timestamp: now,
+            });
+            wf.agent_name = target_agent;
+            wf.phase = target_phase;
+        }
+
+        wf.refresh_markdown();
+        {
+            let mut lock = self.workflows.write().await;
+            lock.insert(wf.id.clone(), wf.clone());
+        }
+        self.save_snapshot(&wf).await;
+        if let Some(ref mnemo) = self.mnemosyne {
+            mnemo.record_workflow_decision(&wf, "workflow_handoff");
+        }
         Ok(wf)
     }
 }
@@ -873,6 +1218,194 @@ mod tests {
             .unwrap();
         assert_eq!(wf.phase, WorkflowPhase::Operations);
         assert_eq!(wf.status, WorkflowStatus::AwaitingHitl);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_inception_to_construction_handoff_with_hitl_and_shared_context() {
+        let path = temp_state_path("handoff-hitl");
+        let store = WorkflowStore::with_state_path(path.clone(), None);
+
+        let wf = store
+            .create_workflow(CreateWorkflowInput {
+                session_key: "C123:1700.3".to_string(),
+                channel: "C123".to_string(),
+                thread_ts: "1700.3".to_string(),
+                user: Some("U_JOE".to_string()),
+                agent_name: "architect-inception".to_string(),
+                instruction: "Concevoir et implémenter le routage sémantique".to_string(),
+                sensitivity_level: "internal".to_string(),
+                action_summary: "cadrage architecture".to_string(),
+                custom_bolts: Some(vec![
+                    (
+                        "Inception".to_string(),
+                        "Cadrage".to_string(),
+                        WorkflowPhase::Inception,
+                    ),
+                    (
+                        "Construction".to_string(),
+                        "Implémentation".to_string(),
+                        WorkflowPhase::Construction,
+                    ),
+                    (
+                        "Verification".to_string(),
+                        "Tests".to_string(),
+                        WorkflowPhase::Verification,
+                    ),
+                ]),
+            })
+            .await;
+
+        // Force workflow back into Inception for explicit Inception -> Construction handoff test
+        let wf = {
+            let mut lock = store.workflows.write().await;
+            let entry = lock.get_mut(&wf.id).unwrap();
+            entry.phase = WorkflowPhase::Inception;
+            entry.current_bolt_index = 0;
+            entry.bolts[0].status = BoltStatus::InProgress;
+            entry.clone()
+        };
+
+        let paused = store
+            .request_handoff(
+                &wf.id,
+                HandoffInput {
+                    target_agent: "builder-construction".to_string(),
+                    target_phase: Some(WorkflowPhase::Construction),
+                    reason: Some("Plan validé, prêt pour Construction".to_string()),
+                    resolved_questions: vec!["Q1: Max 3 sauts ? Oui".to_string()],
+                    decisions: vec!["D1: Utiliser Mnemosyne pour le contexte".to_string()],
+                    architecture_plan: Some("Small Mob Broad Agents".to_string()),
+                    artifacts: HashMap::from([("spec".to_string(), "docs/spec.md".to_string())]),
+                    skip_hitl: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(paused.status, WorkflowStatus::AwaitingHitl);
+        assert_eq!(
+            paused
+                .pending_gate
+                .as_ref()
+                .unwrap()
+                .target_agent
+                .as_deref(),
+            Some("builder-construction")
+        );
+        assert_eq!(
+            paused.workflow_context.architecture_plan.as_deref(),
+            Some("Small Mob Broad Agents")
+        );
+
+        let resumed = store
+            .resolve_gate(&paused.id, GateDecision::Approve)
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, WorkflowStatus::Active);
+        assert_eq!(resumed.phase, WorkflowPhase::Construction);
+        assert_eq!(resumed.agent_name, "builder-construction");
+        assert_eq!(resumed.workflow_context.handoff_depth, 1);
+        assert_eq!(
+            resumed.workflow_context.visited_agents,
+            vec!["architect-inception", "builder-construction"]
+        );
+        assert_eq!(resumed.workflow_context.handoff_history.len(), 1);
+        assert!(resumed.state_markdown.contains("Small Mob Broad Agents"));
+        assert!(resumed.state_markdown.contains("Q1: Max 3 sauts ? Oui"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_handoff_max_depth_and_cycle_detection() {
+        let path = temp_state_path("handoff-bounds");
+        let store = WorkflowStore::with_state_path(path.clone(), None);
+
+        let wf = store
+            .create_workflow(CreateWorkflowInput {
+                session_key: "C123:1700.4".to_string(),
+                channel: "C123".to_string(),
+                thread_ts: "1700.4".to_string(),
+                user: Some("U_JOE".to_string()),
+                agent_name: "architect-inception".to_string(),
+                instruction: "Test bounds".to_string(),
+                sensitivity_level: "internal".to_string(),
+                action_summary: "test bounds".to_string(),
+                custom_bolts: None,
+            })
+            .await;
+
+        // Hop 1: architect-inception -> builder-construction
+        let wf = store
+            .request_handoff(
+                &wf.id,
+                HandoffInput {
+                    target_agent: "builder-construction".to_string(),
+                    target_phase: Some(WorkflowPhase::Construction),
+                    skip_hitl: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf.workflow_context.handoff_depth, 1);
+
+        // Cycle check: builder-construction -> architect-inception must fail
+        let cycle_err = store
+            .request_handoff(
+                &wf.id,
+                HandoffInput {
+                    target_agent: "architect-inception".to_string(),
+                    skip_hitl: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(cycle_err.contains("Cycle de handoff"));
+
+        // Hop 2 & Hop 3 reach max_depth = 3
+        let wf = store
+            .request_handoff(
+                &wf.id,
+                HandoffInput {
+                    target_agent: "verifier-operations".to_string(),
+                    target_phase: Some(WorkflowPhase::Verification),
+                    skip_hitl: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let wf = store
+            .request_handoff(
+                &wf.id,
+                HandoffInput {
+                    target_agent: "opencode-leclerc".to_string(),
+                    target_phase: Some(WorkflowPhase::Operations),
+                    skip_hitl: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf.workflow_context.handoff_depth, 3);
+
+        // Hop 4 exceeds max_depth = 3
+        let depth_err = store
+            .request_handoff(
+                &wf.id,
+                HandoffInput {
+                    target_agent: "antigravity-mail".to_string(),
+                    skip_hitl: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(depth_err.contains("Profondeur maximale"));
 
         let _ = std::fs::remove_file(&path);
     }

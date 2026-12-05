@@ -368,18 +368,73 @@ pub fn agent_node_selector() -> serde_json::Map<String, serde_json::Value> {
         })
 }
 
+/// Bounded handoff metadata propagated to spawned K8s agent Jobs instead of a global
+/// `PREVENT_AGENT_RECURSION=true` lock.
+#[derive(Debug, Clone)]
+pub struct JobHandoffContext {
+    pub workflow_id: String,
+    pub depth: u32,
+    pub max_depth: u32,
+    pub visited_agents: Vec<String>,
+    pub workflow_context_json: Option<String>,
+}
+
+/// Builds bounded handoff environment variables (`AMARAKI_WORKFLOW_ID`, `AMARAKI_HANDOFF_DEPTH`,
+/// `AMARAKI_MAX_HANDOFF_DEPTH`, `AMARAKI_HANDOFF_VISITED_AGENTS`) for agent Jobs.
+pub fn build_handoff_env_vars(
+    handoff: Option<&JobHandoffContext>,
+    agent_name: &str,
+) -> Vec<serde_json::Value> {
+    match handoff {
+        Some(ctx) => {
+            let visited = if ctx.visited_agents.is_empty() {
+                agent_name.to_string()
+            } else {
+                ctx.visited_agents.join(",")
+            };
+            vec![
+                json!({ "name": "AMARAKI_WORKFLOW_ID", "value": ctx.workflow_id }),
+                json!({ "name": "AMARAKI_HANDOFF_DEPTH", "value": ctx.depth.to_string() }),
+                json!({ "name": "AMARAKI_MAX_HANDOFF_DEPTH", "value": ctx.max_depth.to_string() }),
+                json!({ "name": "AMARAKI_HANDOFF_VISITED_AGENTS", "value": visited }),
+            ]
+        }
+        None => vec![
+            json!({ "name": "AMARAKI_HANDOFF_DEPTH", "value": "0" }),
+            json!({ "name": "AMARAKI_MAX_HANDOFF_DEPTH", "value": crate::workflow::DEFAULT_MAX_HANDOFF_DEPTH.to_string() }),
+            json!({ "name": "AMARAKI_HANDOFF_VISITED_AGENTS", "value": agent_name }),
+        ],
+    }
+}
+
 /// Builds a companion ConfigMap holding the full untruncated prompt and optional `aidlc-state.md`
 /// so agent Jobs are not constrained by the 4000-char CLI/env preview limit.
+#[cfg(test)]
 pub fn build_job_context_configmap(
     ns: &str,
     job_id: &str,
     prompt: &str,
     aidlc_state_md: Option<&str>,
 ) -> ConfigMap {
+    build_job_context_configmap_with_workflow_context(ns, job_id, prompt, aidlc_state_md, None)
+}
+
+/// Builds a companion ConfigMap holding `prompt.txt`, optional `aidlc-state.md`, and optional
+/// `workflow-context.json` so artifacts pass across AI-DLC phases without loss between Jobs.
+pub fn build_job_context_configmap_with_workflow_context(
+    ns: &str,
+    job_id: &str,
+    prompt: &str,
+    aidlc_state_md: Option<&str>,
+    workflow_context_json: Option<&str>,
+) -> ConfigMap {
     let mut data = std::collections::BTreeMap::new();
     data.insert("prompt.txt".to_string(), prompt.to_string());
     if let Some(state_md) = aidlc_state_md {
         data.insert("aidlc-state.md".to_string(), state_md.to_string());
+    }
+    if let Some(wf_ctx) = workflow_context_json {
+        data.insert("workflow-context.json".to_string(), wf_ctx.to_string());
     }
 
     ConfigMap {
@@ -566,6 +621,36 @@ pub async fn spawn_agent_job_with_context(
         metrics,
         aidlc_state_md,
         None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_agent_job_with_handoff(
+    client: &kube::Client,
+    ns: &str,
+    agent_runner_image: &str,
+    agent_name: &str,
+    prompt: &str,
+    channel: &str,
+    thread_ts: &str,
+    metrics: &MetricsStore,
+    aidlc_state_md: Option<&str>,
+    handoff: Option<&JobHandoffContext>,
+) -> Result<String, kube::Error> {
+    spawn_agent_job_internal(
+        client,
+        ns,
+        agent_runner_image,
+        agent_name,
+        prompt,
+        channel,
+        thread_ts,
+        metrics,
+        aidlc_state_md,
+        None,
+        handoff,
     )
     .await
 }
@@ -593,6 +678,7 @@ pub async fn spawn_agent_job_with_issue(
         metrics,
         None,
         issue_context,
+        None,
     )
     .await
 }
@@ -609,6 +695,7 @@ async fn spawn_agent_job_internal(
     metrics: &MetricsStore,
     aidlc_state_md: Option<&str>,
     issue_context: Option<&crate::metrics::IssueContext>,
+    handoff: Option<&JobHandoffContext>,
 ) -> Result<String, kube::Error> {
     let jobs: Api<Job> = Api::namespaced(client.clone(), ns);
     let short_uuid = &uuid::Uuid::new_v4().to_string()[..8];
@@ -626,8 +713,11 @@ async fn spawn_agent_job_internal(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "Gemini 4 Hydrogen (Medium)".to_string());
 
-    // Env preview capped at 4000 chars for logs; full prompt & aidlc-state.md are mounted via ConfigMap
-    let needs_context_cm = prompt.chars().count() > 4000 || aidlc_state_md.is_some();
+    // Env preview capped at 4000 chars for logs; full prompt, aidlc-state.md & workflow-context.json are mounted via ConfigMap
+    let workflow_context_json = handoff.and_then(|h| h.workflow_context_json.as_deref());
+    let needs_context_cm = prompt.chars().count() > 4000
+        || aidlc_state_md.is_some()
+        || workflow_context_json.is_some();
     let bounded_prompt = if prompt.chars().count() > 4000 {
         let truncated: String = prompt.chars().take(3950).collect();
         format!(
@@ -640,7 +730,13 @@ async fn spawn_agent_job_internal(
 
     if needs_context_cm {
         let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), ns);
-        let cm = build_job_context_configmap(ns, &job_id, prompt, aidlc_state_md);
+        let cm = build_job_context_configmap_with_workflow_context(
+            ns,
+            &job_id,
+            prompt,
+            aidlc_state_md,
+            workflow_context_json,
+        );
         if let Err(e) = cm_api.create(&kube::api::PostParams::default(), &cm).await {
             warn!(
                 "[K8S] ⚠️ Impossible de créer le ConfigMap de contexte '{}-context': {}",
@@ -683,8 +779,8 @@ async fn spawn_agent_job_internal(
         json!({ "name": "AMARAKI_JOB_ID", "value": job_id }),
         json!({ "name": "ARAMAKI_JOB_ID", "value": job_id }),
         json!({ "name": "MAX_AGENT_ITERATIONS", "value": max_iterations.to_string() }),
-        json!({ "name": "PREVENT_AGENT_RECURSION", "value": "true" }),
     ];
+    env_list.extend(build_handoff_env_vars(handoff, agent_name));
 
     if is_antigravity {
         let primary_user = std::env::var("ANTIGRAVITY_USER")
@@ -3914,6 +4010,44 @@ Erreur réseau lors de l'appel MCP.\n\
         assert_eq!(
             data.get("aidlc-state.md").map(String::as_str),
             Some(state_md)
+        );
+    }
+
+    #[test]
+    fn test_bounded_handoff_env_vars_and_workflow_context_configmap() {
+        let ctx = JobHandoffContext {
+            workflow_id: "wf-issue-21".to_string(),
+            depth: 1,
+            max_depth: 3,
+            visited_agents: vec![
+                "architect-inception".to_string(),
+                "builder-construction".to_string(),
+            ],
+            workflow_context_json: Some(r#"{"decisions":["D1"]}"#.to_string()),
+        };
+
+        let env_vars = build_handoff_env_vars(Some(&ctx), "builder-construction");
+        let names: Vec<&str> = env_vars
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert!(!names.contains(&"PREVENT_AGENT_RECURSION"));
+        assert!(names.contains(&"AMARAKI_WORKFLOW_ID"));
+        assert!(names.contains(&"AMARAKI_HANDOFF_DEPTH"));
+        assert!(names.contains(&"AMARAKI_MAX_HANDOFF_DEPTH"));
+        assert!(names.contains(&"AMARAKI_HANDOFF_VISITED_AGENTS"));
+
+        let cm = build_job_context_configmap_with_workflow_context(
+            "amaraki",
+            "job-456",
+            "prompt",
+            Some("# State"),
+            ctx.workflow_context_json.as_deref(),
+        );
+        let data = cm.data.expect("ConfigMap data should exist");
+        assert_eq!(
+            data.get("workflow-context.json").map(String::as_str),
+            Some(r#"{"decisions":["D1"]}"#)
         );
     }
 
