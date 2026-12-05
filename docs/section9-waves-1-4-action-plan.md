@@ -34,4 +34,4 @@ Toutes les issues de remédiation rattachées à cet EPIC ont été livrées et 
 
 ## 3. Reliquat hors chemin critique
 
-- [JZacharie/Amaraki#16](https://github.com/JZacharie/Amaraki/issues/16) (`priority/P3`, bloqué quota image) : régénération des portraits IA des 5 agents restants — suivi indépendamment en backlog P3.
+- [JZacharie/Amaraki#16](https://github.com/JZacharie/Amaraki/issues/16) (`priority/P3`) : régénération des portraits IA des 5 agents restants (`antigravity-cli.jpg`, `antigravity-dev.jpg`, `antigravity-pr-updater.jpg`, `opencode-leclerc.jpg`, `worker-google.jpg`) en 512×512 JPEG — **LIVRÉ** via [`JZacharie/jo3@af1cac9a`](https://github.com/JZacharie/jo3/commit/af1cac9add235a90b726f27c302c64368fbad45e) (`values/ai/section9/manifests/configmap-assets.yaml`, `configmap-html.yaml`, `deployment.yaml`).
