@@ -72,6 +72,14 @@ pub struct AgentStats {
     pub skills: Option<Vec<String>>,
     #[serde(default)]
     pub git_repos: Option<Vec<crate::k8s::AgentGitRepo>>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub service_account: Option<String>,
+    #[serde(default)]
+    pub active_deadline_seconds: Option<i64>,
 }
 
 impl AgentStats {
@@ -98,6 +106,10 @@ impl AgentStats {
             env: HashMap::new(),
             skills: None,
             git_repos: None,
+            engine: None,
+            thinking: None,
+            service_account: None,
+            active_deadline_seconds: None,
         }
     }
 
@@ -509,6 +521,23 @@ impl MetricsStore {
             if !t_entry.agents.contains(&name.to_string()) {
                 t_entry.agents.push(name.to_string());
             }
+        }
+    }
+
+    pub async fn set_agent_runtime_metadata(
+        &self,
+        name: &str,
+        engine: Option<String>,
+        thinking: Option<String>,
+        service_account: Option<String>,
+        active_deadline_seconds: Option<i64>,
+    ) {
+        let mut agents = self.agent_stats.write().await;
+        if let Some(entry) = agents.get_mut(name) {
+            entry.engine = engine;
+            entry.thinking = thinking;
+            entry.service_account = service_account;
+            entry.active_deadline_seconds = active_deadline_seconds;
         }
     }
 

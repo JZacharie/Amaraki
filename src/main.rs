@@ -14,6 +14,7 @@ use std::sync::Arc;
 use tracing::{error, info, info_span, warn, Instrument};
 
 mod auth;
+mod capabilities;
 mod gatekeeper;
 mod k8s;
 mod metrics;
@@ -250,6 +251,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/dashboard", get(web::dashboard_html_handler))
         .route("/api/dashboard/stats", get(web::dashboard_stats_handler))
         .route("/api/agents/:name/config", get(web::agent_config_handler))
+        .route(
+            "/api/agents/capabilities",
+            get(web::agents_capabilities_handler),
+        )
+        .route("/api/skills/catalog", get(web::skills_catalog_handler))
+        .route(
+            "/api/agents/:name/capabilities/preview",
+            post(web::preview_agent_capabilities_handler),
+        )
+        .route(
+            "/api/agents/:name/capabilities/pr",
+            post(web::create_agent_capabilities_pr_handler),
+        )
         .route("/api/auth/logout", post(web::logout_handler))
         .route("/api/auth/me", get(web::auth_me_handler))
         .route("/api/agents/test-trigger", post(web::test_trigger_handler))

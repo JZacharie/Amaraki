@@ -2,7 +2,7 @@ use crate::auth::{AuthConfig, LoginPayload, LoginResponse};
 use crate::metrics::MetricsStore;
 use crate::slack::SlackNotifier;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     Json,
@@ -106,29 +106,47 @@ pub async fn agent_reports_handler(
     .into_response()
 }
 
-// Agent configuration JSON export API
+#[derive(Deserialize)]
+pub struct SkillsCatalogQuery {
+    pub source: Option<String>,
+    pub q: Option<String>,
+    pub source_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateCapabilitiesPayload {
+    pub skills: Option<Vec<String>>,
+    pub git_repos: Option<Vec<crate::k8s::AgentGitRepo>>,
+    pub commit_message: Option<String>,
+}
+
+// Agent configuration JSON export API (enriched with capabilities, skills, gitRepos & memory)
 pub async fn agent_config_handler(
     State(state): State<Arc<WebState>>,
     Path(agent_name): Path<String>,
 ) -> impl IntoResponse {
     if let Some(agent) = state.metrics.get_agent(&agent_name).await {
+        let cap_view = crate::capabilities::build_agent_capabilities_view(&agent, None).await;
+        let known_repos = crate::capabilities::known_git_repos();
         let config = serde_json::json!({
-            "name": agent.name,
-            "description": agent.description,
-            "model": agent.model,
-            "system_prompt": agent.system_prompt,
-            "mcp_servers": agent.mcp_servers,
-            "max_iterations": agent.max_iterations.unwrap_or(10),
-            "env": agent.env,
-            "tools_exposed": agent.tools_exposed,
-            "stats": {
-                "total_runs": agent.total_runs,
-                "success_count": agent.success_count,
-                "failure_count": agent.failure_count,
-                "running_count": agent.running_count,
-                "total_duration_secs": agent.total_duration_secs,
-                "last_run": agent.last_run
-            }
+            "name": cap_view.name,
+            "description": cap_view.description,
+            "engine": cap_view.engine,
+            "model": cap_view.model,
+            "thinking": cap_view.thinking,
+            "system_prompt": cap_view.system_prompt,
+            "mcp_servers": cap_view.mcp_servers,
+            "max_iterations": cap_view.max_iterations,
+            "active_deadline_seconds": cap_view.active_deadline_seconds,
+            "service_account": cap_view.service_account,
+            "env": cap_view.env,
+            "tools_exposed": cap_view.tools_exposed,
+            "skills": cap_view.skills,
+            "raw_skills": cap_view.raw_skills,
+            "git_repos": cap_view.git_repos,
+            "memory": cap_view.memory,
+            "known_git_repos": known_repos,
+            "stats": cap_view.stats
         });
         (StatusCode::OK, Json(config)).into_response()
     } else {
@@ -140,6 +158,114 @@ pub async fn agent_config_handler(
             })),
         )
             .into_response()
+    }
+}
+
+// List all discovered agents with their full capabilities inventory
+pub async fn agents_capabilities_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    let summary = state.metrics.get_dashboard_summary(&state.namespace).await;
+    let (mnemosyne_url, mnemosyne_reachable, actors) =
+        crate::capabilities::fetch_mnemosyne_actors(None).await;
+    let views: Vec<crate::capabilities::AgentCapabilitiesView> = summary
+        .agents
+        .iter()
+        .map(|agent| {
+            crate::capabilities::build_agent_capabilities_view_with_actors(
+                agent,
+                &mnemosyne_url,
+                mnemosyne_reachable,
+                &actors,
+            )
+        })
+        .collect();
+    Json(serde_json::json!({
+        "status": "ok",
+        "count": views.len(),
+        "agents": views,
+        "known_git_repos": crate::capabilities::known_git_repos()
+    }))
+}
+
+// Search configurable Skills knowledge base (Skills Builder, GitHub, NPM, Builtin)
+pub async fn skills_catalog_handler(Query(params): Query<SkillsCatalogQuery>) -> impl IntoResponse {
+    let source = params.source.unwrap_or_else(|| "all".to_string());
+    let query = params.q.unwrap_or_default();
+    let res = crate::capabilities::fetch_skills_catalog(
+        &source,
+        &query,
+        params.source_url.as_deref(),
+        None,
+        None,
+    )
+    .await;
+    Json(res)
+}
+
+fn is_valid_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+// Preview GitOps diff on JZacharie/jo3 (values/ai/amaraki/values.yaml)
+pub async fn preview_agent_capabilities_handler(
+    Path(agent_name): Path<String>,
+    Json(payload): Json<UpdateCapabilitiesPayload>,
+) -> Response {
+    if !is_valid_agent_name(&agent_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nom d'agent invalide" })),
+        )
+            .into_response();
+    }
+    match crate::capabilities::preview_gitops_diff(
+        &agent_name,
+        payload.skills.as_deref(),
+        payload.git_repos.as_deref(),
+        None,
+    )
+    .await
+    {
+        Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+// Create GitOps PR on JZacharie/jo3 (values/ai/amaraki/values.yaml)
+pub async fn create_agent_capabilities_pr_handler(
+    Path(agent_name): Path<String>,
+    Json(payload): Json<UpdateCapabilitiesPayload>,
+) -> Response {
+    if !is_valid_agent_name(&agent_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nom d'agent invalide" })),
+        )
+            .into_response();
+    }
+    match crate::capabilities::create_gitops_pr(
+        &agent_name,
+        payload.skills.as_deref(),
+        payload.git_repos.as_deref(),
+        payload.commit_message.as_deref(),
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
     }
 }
 
@@ -1381,6 +1507,142 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       font-weight: 600;
       color: #fff;
     }
+
+    /* Main Navigation Tabs */
+    .main-nav-tabs {
+      display: flex;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      padding-bottom: 0.75rem;
+      flex-wrap: wrap;
+    }
+    .main-nav-tab {
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: var(--text-muted);
+      padding: 0.55rem 1.1rem;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .main-nav-tab:hover {
+      color: #fff;
+      border-color: rgba(0, 242, 254, 0.35);
+    }
+    .main-nav-tab.active {
+      background: linear-gradient(135deg, rgba(0, 242, 254, 0.18), rgba(79, 172, 254, 0.15));
+      border-color: var(--accent-cyan);
+      color: var(--accent-cyan);
+      box-shadow: 0 0 12px rgba(0, 242, 254, 0.18);
+    }
+    .view-section { display: none; }
+    .view-section.active { display: block; }
+
+    /* Capabilities Portal */
+    .cap-layout {
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .cap-layout { grid-template-columns: 1fr; }
+    }
+    .cap-agent-item {
+      padding: 0.75rem 0.9rem;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      background: rgba(255, 255, 255, 0.02);
+      margin-bottom: 0.55rem;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .cap-agent-item:hover {
+      border-color: rgba(0, 242, 254, 0.35);
+      background: rgba(0, 242, 254, 0.05);
+    }
+    .cap-agent-item.active {
+      border-color: var(--accent-cyan);
+      background: rgba(0, 242, 254, 0.1);
+    }
+    .cap-section-title {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent-cyan);
+      margin-bottom: 0.65rem;
+      font-weight: 700;
+    }
+    .git-repo-row {
+      display: grid;
+      grid-template-columns: auto 1fr auto auto;
+      gap: 0.75rem;
+      align-items: center;
+      padding: 0.55rem 0.75rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      font-size: 0.82rem;
+    }
+    .git-repo-row:last-child { border-bottom: none; }
+    .cap-input {
+      background: #030712;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+      padding: 0.42rem 0.65rem;
+      border-radius: 6px;
+      font-size: 0.8rem;
+    }
+    .cap-input:focus {
+      outline: none;
+      border-color: var(--accent-cyan);
+    }
+    .skill-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(0, 242, 254, 0.25);
+      border-radius: 6px;
+      padding: 0.35rem 0.6rem;
+      font-size: 0.78rem;
+      margin: 0.2rem;
+    }
+    .skill-chip button {
+      background: none;
+      border: none;
+      color: var(--ruby);
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.9rem;
+    }
+    .catalog-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.55rem 0.75rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      font-size: 0.8rem;
+    }
+    .diff-box {
+      background: #030712;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 8px;
+      padding: 0.85rem;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      line-height: 1.45;
+      max-height: 320px;
+      overflow: auto;
+      white-space: pre;
+      margin-top: 0.75rem;
+    }
+    .diff-add { color: #34d399; display: block; }
+    .diff-del { color: #fb7185; display: block; }
+    .diff-hdr { color: #38bdf8; display: block; font-weight: 700; }
+    .diff-ctx { color: #94a3b8; display: block; }
   </style>
 </head>
 <body>
@@ -1411,6 +1673,12 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   </header>
 
   <main>
+    <div class="main-nav-tabs" role="tablist">
+      <button class="main-nav-tab active" data-view="view-overview">📊 Vue d'ensemble & Observabilité</button>
+      <button class="main-nav-tab" data-view="view-capabilities">🧬 Capacités & Config Agents (Gits, Skills, Mémoires)</button>
+    </div>
+
+    <div id="view-overview" class="view-section active">
     <!-- KPI Row -->
     <div class="kpi-grid">
       <div class="kpi-card">
@@ -1575,6 +1843,110 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         </div>
       </div>
     </div>
+    </div><!-- /view-overview -->
+
+    <!-- View 2: Agent Capabilities & GitOps Config Portal -->
+    <div id="view-capabilities" class="view-section">
+      <div class="cap-layout">
+        <!-- Left Sidebar: Discovered Agents -->
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title"><span>🤖 Agents Section 9</span></div>
+            <button id="btnReloadCapabilities" class="btn-action" style="padding:0.25rem 0.55rem; font-size:0.75rem;">↻</button>
+          </div>
+          <input id="capAgentFilter" class="cap-input" type="text" placeholder="Filtrer un agent..." style="width:100%; margin-bottom:0.75rem;">
+          <div id="capAgentList" style="max-height:70vh; overflow-y:auto;">
+            <p style="color:var(--text-muted); font-size:0.82rem;">Chargement des agents...</p>
+          </div>
+        </div>
+
+        <!-- Right Detail Card -->
+        <div id="capDetailPanel" class="panel">
+          <div id="capEmptyState" style="text-align:center; padding:3rem 1rem; color:var(--text-muted);">
+            Sélectionnez un agent à gauche pour inspecter et éditer ses dépôts Git, Skills, Mémoires et configuration complète.
+          </div>
+          <div id="capDetailContent" style="display:none;">
+            <div class="panel-header" style="margin-bottom:1rem;">
+              <div>
+                <h2 id="capAgentName" style="font-size:1.2rem; color:#fff;">agent-name</h2>
+                <div id="capAgentDesc" style="font-size:0.8rem; color:var(--text-muted); margin-top:0.2rem;"></div>
+              </div>
+              <div style="display:flex; gap:0.5rem; align-items:center;">
+                <span id="capEngineBadge" class="badge-pill mono" style="background:rgba(139,92,246,0.18); color:#c4b5fd; border:1px solid rgba(139,92,246,0.35);">engine</span>
+                <span id="capModelBadge" class="badge-pill mono" style="background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.3);">model</span>
+              </div>
+            </div>
+
+            <!-- Full Config Summary -->
+            <div class="meta-grid">
+              <div class="meta-card"><div class="label">Engine</div><div class="value mono" id="capCfgEngine">--</div></div>
+              <div class="meta-card"><div class="label">Modèle</div><div class="value mono" id="capCfgModel">--</div></div>
+              <div class="meta-card"><div class="label">Thinking</div><div class="value mono" id="capCfgThinking">--</div></div>
+              <div class="meta-card"><div class="label">Max Iterations</div><div class="value mono" id="capCfgMaxIter">--</div></div>
+              <div class="meta-card"><div class="label">Deadline (s)</div><div class="value mono" id="capCfgDeadline">--</div></div>
+              <div class="meta-card"><div class="label">Serveurs MCP</div><div class="value mono" id="capCfgMcpCount">0</div></div>
+            </div>
+
+            <!-- Memories (Wiki + Mnemosyne) -->
+            <div style="margin-bottom:1.25rem; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07); border-radius:8px; padding:0.9rem;">
+              <div class="cap-section-title">🧠 Mémoires (Wiki amaraki-agent-memory & Mnemosyne)</div>
+              <div id="capMemoryBox" style="font-size:0.82rem; display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:0.75rem;"></div>
+            </div>
+
+            <!-- Git Repositories Checkboxes -->
+            <div style="margin-bottom:1.25rem; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07); border-radius:8px; padding:0.9rem;">
+              <div class="cap-section-title">📚 Dépôts Git (Cases à cocher & mode Writable)</div>
+              <div id="capGitReposList" style="background:#030712; border:1px solid rgba(255,255,255,0.08); border-radius:6px; max-height:300px; overflow-y:auto;"></div>
+            </div>
+
+            <!-- Skills + Import Catalog -->
+            <div style="margin-bottom:1.25rem; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07); border-radius:8px; padding:0.9rem;">
+              <div class="cap-section-title">🧩 Skills Actifs & Import (Skills Builder / GitHub / NPM)</div>
+              <div id="capActiveSkills" style="margin-bottom:0.85rem;"></div>
+
+              <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.65rem; align-items:center;">
+                <select id="capSkillSource" class="cap-input">
+                  <option value="all">Toutes sources</option>
+                  <option value="skills.sh">Skills Builder (skills.sh)</option>
+                  <option value="github">GitHub (addyosmani/agent-skills)</option>
+                  <option value="npm">NPM Public Registry</option>
+                  <option value="builtin">Section 9 (Builtin)</option>
+                </select>
+                <input id="capSkillSourceUrl" class="cap-input" type="text" placeholder="URL / repo base de connaissances (ex: https://skills.sh ou owner/repo)" style="flex:1; min-width:220px;">
+                <input id="capSkillQuery" class="cap-input" type="text" placeholder="Rechercher un skill ou paquet npm..." style="flex:1; min-width:180px;">
+                <button id="btnSearchSkills" class="btn-copy">🔍 Rechercher</button>
+              </div>
+              <div id="capSkillsCatalog" style="background:#030712; border:1px solid rgba(255,255,255,0.08); border-radius:6px; max-height:220px; overflow-y:auto;">
+                <div style="padding:0.65rem; color:var(--text-muted); font-size:0.8rem;">Cliquez sur « Rechercher » pour explorer Skills Builder, GitHub ou NPM.</div>
+              </div>
+            </div>
+
+            <!-- System Prompt & MCP Details -->
+            <details style="margin-bottom:1.25rem; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07); border-radius:8px; padding:0.75rem 0.9rem;">
+              <summary style="cursor:pointer; font-size:0.82rem; font-weight:600; color:var(--text-muted);">📝 Voir Prompt Système & Serveurs MCP</summary>
+              <div id="capMcpDetails" style="margin-top:0.75rem; font-size:0.8rem;"></div>
+              <pre id="capPromptPreview" class="prompt-box" style="margin-top:0.75rem; max-height:220px; overflow:auto;"></pre>
+            </details>
+
+            <!-- GitOps Diff Preview & PR Submit -->
+            <div style="background:rgba(0,242,254,0.04); border:1px solid rgba(0,242,254,0.2); border-radius:8px; padding:0.9rem;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+                <div>
+                  <div style="font-weight:700; font-size:0.9rem; color:#fff;">🚀 Persistance GitOps (<span class="mono">JZacharie/jo3</span>)</div>
+                  <div style="font-size:0.76rem; color:var(--text-muted);">Met à jour <span class="mono">values/ai/amaraki/values.yaml</span> via Pull Request dédiée.</div>
+                </div>
+                <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+                  <button id="btnPreviewGitOps" class="btn-action">🔍 Aperçu Diff</button>
+                  <button id="btnSubmitGitOpsPr" class="btn-export">🚀 Créer PR GitOps</button>
+                </div>
+              </div>
+              <div id="capGitOpsStatus" style="margin-top:0.65rem; font-size:0.82rem;"></div>
+              <div id="capDiffPreview" class="diff-box" style="display:none;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div><!-- /view-capabilities -->
   </main>
 
   <footer>
@@ -2245,7 +2617,557 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     // Initial load
     fetchStats();
     setupRefresh();
+
+    // =========================================================================
+    // Capabilities & GitOps Config Portal (Issue #28)
+    // =========================================================================
+    let capAgentsData = [];
+    let capKnownRepos = [];
+    let capSelectedAgent = null;
+    let capDraftSkills = [];
+    let capDraftRepos = [];
+
+    document.querySelectorAll('.main-nav-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const viewId = btn.getAttribute('data-view');
+        document.querySelectorAll('.main-nav-tab').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.view-section').forEach(sec => sec.classList.toggle('active', sec.id === viewId));
+        if (viewId === 'view-capabilities' && capAgentsData.length === 0) {
+          loadCapabilitiesData();
+        }
+      });
+    });
+
+    async function loadCapabilitiesData() {
+      const listEl = document.getElementById('capAgentList');
+      try {
+        const resp = await fetch('/api/agents/capabilities');
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        capAgentsData = data.agents || [];
+        capKnownRepos = data.known_git_repos || [];
+        renderCapAgentList();
+        if (capSelectedAgent) {
+          const updated = capAgentsData.find(a => a.name === capSelectedAgent.name);
+          if (updated) selectCapAgent(updated);
+        } else if (capAgentsData.length > 0) {
+          selectCapAgent(capAgentsData[0]);
+        }
+      } catch (e) {
+        listEl.textContent = 'Erreur chargement capacités: ' + e.message;
+      }
+    }
+
+    function renderCapAgentList() {
+      const listEl = document.getElementById('capAgentList');
+      const filter = (document.getElementById('capAgentFilter').value || '').toLowerCase();
+      listEl.replaceChildren();
+      const filtered = capAgentsData.filter(a => a.name.toLowerCase().includes(filter));
+      if (filtered.length === 0) {
+        const p = document.createElement('p');
+        p.style.cssText = 'color:var(--text-muted); font-size:0.82rem;';
+        p.textContent = 'Aucun agent trouvé.';
+        listEl.appendChild(p);
+        return;
+      }
+      filtered.forEach(agent => {
+        const div = document.createElement('div');
+        div.className = 'cap-agent-item' + (capSelectedAgent && capSelectedAgent.name === agent.name ? ' active' : '');
+        const title = document.createElement('div');
+        title.style.cssText = 'font-weight:700; font-size:0.86rem; color:#fff;';
+        title.textContent = agent.name;
+        const meta = document.createElement('div');
+        meta.style.cssText = 'font-size:0.72rem; color:var(--text-muted); margin-top:0.2rem;';
+        meta.textContent = (agent.engine || 'opencode') + ' · ' + (agent.git_repos || []).length + ' gits · ' + (agent.raw_skills || []).length + ' skills';
+        div.appendChild(title);
+        div.appendChild(meta);
+        div.addEventListener('click', () => selectCapAgent(agent));
+        listEl.appendChild(div);
+      });
+    }
+
+    function selectCapAgent(agent) {
+      capSelectedAgent = agent;
+      capDraftSkills = [...(agent.raw_skills || [])];
+      capDraftRepos = JSON.parse(JSON.stringify(agent.git_repos || []));
+      renderCapAgentList();
+
+      document.getElementById('capEmptyState').style.display = 'none';
+      document.getElementById('capDetailContent').style.display = 'block';
+      document.getElementById('capDiffPreview').style.display = 'none';
+      document.getElementById('capGitOpsStatus').textContent = '';
+
+      document.getElementById('capAgentName').textContent = agent.name;
+      document.getElementById('capAgentDesc').textContent = agent.description || '';
+      document.getElementById('capEngineBadge').textContent = agent.engine || 'opencode';
+      document.getElementById('capModelBadge').textContent = agent.model || '';
+      document.getElementById('capCfgEngine').textContent = agent.engine || 'opencode';
+      document.getElementById('capCfgModel').textContent = agent.model || '--';
+      document.getElementById('capCfgThinking').textContent = agent.thinking || 'Medium';
+      document.getElementById('capCfgMaxIter').textContent = agent.max_iterations || 10;
+      document.getElementById('capCfgDeadline').textContent = agent.active_deadline_seconds || 3600;
+      document.getElementById('capCfgMcpCount').textContent = (agent.mcp_servers || []).length;
+
+      // Memory box
+      const memBox = document.getElementById('capMemoryBox');
+      memBox.replaceChildren();
+      const mem = agent.memory || {};
+      const wikiCard = document.createElement('div');
+      wikiCard.style.cssText = 'background:#030712; padding:0.65rem; border-radius:6px; border:1px solid rgba(255,255,255,0.06);';
+      const wikiTitle = document.createElement('div');
+      wikiTitle.style.cssText = 'font-weight:700; color:var(--accent-cyan); margin-bottom:0.25rem;';
+      wikiTitle.textContent = '📖 Wiki (amaraki-agent-memory): ' + (mem.wiki_repo_attached ? (mem.wiki_writable ? 'LECTURE/ÉCRITURE' : 'LECTURE SEULE') : 'NON ATTACHÉ');
+      const wikiPath = document.createElement('div');
+      wikiPath.className = 'mono';
+      wikiPath.style.cssText = 'font-size:0.74rem; color:#94a3b8; word-break:break-all;';
+      wikiPath.textContent = mem.wiki_path || ('~/workspace/wiki/agents/' + agent.name + '/memory.md');
+      wikiCard.appendChild(wikiTitle);
+      wikiCard.appendChild(wikiPath);
+
+      const mnemCard = document.createElement('div');
+      mnemCard.style.cssText = 'background:#030712; padding:0.65rem; border-radius:6px; border:1px solid rgba(255,255,255,0.06);';
+      const mnemTitle = document.createElement('div');
+      mnemTitle.style.cssText = 'font-weight:700; color:#c4b5fd; margin-bottom:0.25rem;';
+      mnemTitle.textContent = '🧬 Mnemosyne: ' + (mem.mnemosyne_reachable ? (mem.mnemosyne_registered ? 'ENREGISTRÉ' : 'DISPONIBLE (non enregistré)') : 'HORS LIGNE / LOCAL');
+      const mnemSub = document.createElement('div');
+      mnemSub.className = 'mono';
+      mnemSub.style.cssText = 'font-size:0.74rem; color:#94a3b8;';
+      mnemSub.textContent = 'Sensibilité: ' + (mem.mnemosyne_sensitivity || 'internal') + (mem.mnemosyne_capabilities && mem.mnemosyne_capabilities.length ? ' · Caps: ' + mem.mnemosyne_capabilities.join(', ') : '');
+      mnemCard.appendChild(mnemTitle);
+      mnemCard.appendChild(mnemSub);
+      memBox.appendChild(wikiCard);
+      memBox.appendChild(mnemCard);
+
+      // MCP & Prompt details
+      const mcpDetails = document.getElementById('capMcpDetails');
+      mcpDetails.replaceChildren();
+      if (agent.mcp_servers && agent.mcp_servers.length > 0) {
+        agent.mcp_servers.forEach(s => {
+          const d = document.createElement('div');
+          d.className = 'mono';
+          d.textContent = '• ' + s.name + ' (' + (s.server_type || 'local') + ') ' + (s.url || s.command || '');
+          mcpDetails.appendChild(d);
+        });
+      } else {
+        mcpDetails.textContent = 'Aucun serveur MCP configuré.';
+      }
+      document.getElementById('capPromptPreview').textContent = agent.system_prompt || 'Aucun systemPrompt personnalisé.';
+
+      renderCapGitRepos();
+      renderCapActiveSkills();
+    }
+
+    function renderCapGitRepos() {
+      const container = document.getElementById('capGitReposList');
+      container.replaceChildren();
+
+      // Merge known repos + any custom repos currently on the agent
+      const allRepos = [...capKnownRepos];
+      capDraftRepos.forEach(dr => {
+        if (!allRepos.some(kr => kr.url === dr.url)) {
+          allRepos.push({
+            name: dr.name || dr.url.split('/').pop().replace('.git', ''),
+            url: dr.url,
+            default_branch: dr.branch || 'main',
+            default_path: dr.path || dr.name || 'repo',
+            description: 'Dépôt personnalisé'
+          });
+        }
+      });
+
+      allRepos.forEach(kr => {
+        const existingIdx = capDraftRepos.findIndex(r => r.url === kr.url);
+        const isAttached = existingIdx >= 0;
+        const attachedObj = isAttached ? capDraftRepos[existingIdx] : null;
+
+        const row = document.createElement('div');
+        row.className = 'git-repo-row';
+
+        const chkActive = document.createElement('input');
+        chkActive.type = 'checkbox';
+        chkActive.checked = isAttached;
+        chkActive.title = 'Activer ce dépôt pour l\'agent';
+        chkActive.addEventListener('change', () => {
+          if (chkActive.checked) {
+            capDraftRepos.push({
+              url: kr.url,
+              name: kr.name,
+              branch: kr.default_branch || 'main',
+              path: kr.default_path || kr.name,
+              writable: false,
+              secret_ref: 'amaraki-github-credentials',
+              token_key: 'GITHUB_TOKEN'
+            });
+          } else {
+            capDraftRepos = capDraftRepos.filter(r => r.url !== kr.url);
+          }
+          renderCapGitRepos();
+        });
+
+        const infoDiv = document.createElement('div');
+        const nameStrong = document.createElement('strong');
+        nameStrong.style.color = isAttached ? 'var(--accent-cyan)' : '#e2e8f0';
+        nameStrong.textContent = kr.name;
+        const descSpan = document.createElement('div');
+        descSpan.className = 'mono';
+        descSpan.style.cssText = 'font-size:0.72rem; color:var(--text-muted);';
+        descSpan.textContent = kr.url + ' — ' + (kr.description || '');
+        infoDiv.appendChild(nameStrong);
+        infoDiv.appendChild(descSpan);
+
+        const branchInput = document.createElement('input');
+        branchInput.type = 'text';
+        branchInput.className = 'cap-input mono';
+        branchInput.style.width = '90px';
+        branchInput.value = attachedObj ? (attachedObj.branch || 'main') : (kr.default_branch || 'main');
+        branchInput.disabled = !isAttached;
+        branchInput.addEventListener('change', () => {
+          if (attachedObj) attachedObj.branch = branchInput.value.trim() || 'main';
+        });
+
+        const writableLabel = document.createElement('label');
+        writableLabel.style.cssText = 'display:flex; align-items:center; gap:0.35rem; font-size:0.76rem; color:' + (isAttached ? '#fff' : 'var(--text-muted)');
+        const chkWritable = document.createElement('input');
+        chkWritable.type = 'checkbox';
+        chkWritable.checked = !!(attachedObj && attachedObj.writable);
+        chkWritable.disabled = !isAttached;
+        chkWritable.addEventListener('change', () => {
+          if (attachedObj) attachedObj.writable = chkWritable.checked;
+        });
+        const wText = document.createElement('span');
+        wText.textContent = 'Writable';
+        writableLabel.appendChild(chkWritable);
+        writableLabel.appendChild(wText);
+
+        row.appendChild(chkActive);
+        row.appendChild(infoDiv);
+        row.appendChild(branchInput);
+        row.appendChild(writableLabel);
+        container.appendChild(row);
+      });
+    }
+
+    function renderCapActiveSkills() {
+      const container = document.getElementById('capActiveSkills');
+      container.replaceChildren();
+      if (capDraftSkills.length === 0) {
+        const span = document.createElement('span');
+        span.style.cssText = 'color:var(--text-muted); font-size:0.8rem;';
+        span.textContent = 'Aucun skill attaché à cet agent.';
+        container.appendChild(span);
+        return;
+      }
+      capDraftSkills.forEach((skillId, idx) => {
+        const chip = document.createElement('span');
+        chip.className = 'skill-chip mono';
+        const label = document.createElement('span');
+        label.textContent = skillId;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.title = 'Retirer ce skill';
+        rm.addEventListener('click', () => {
+          capDraftSkills.splice(idx, 1);
+          renderCapActiveSkills();
+        });
+        chip.appendChild(label);
+        chip.appendChild(rm);
+        container.appendChild(chip);
+      });
+    }
+
+    async function searchSkillsCatalog() {
+      const source = document.getElementById('capSkillSource').value;
+      const sourceUrl = document.getElementById('capSkillSourceUrl').value.trim();
+      const query = document.getElementById('capSkillQuery').value.trim();
+      const box = document.getElementById('capSkillsCatalog');
+      box.textContent = 'Recherche en cours...';
+      try {
+        const params = new URLSearchParams({ source, q: query });
+        if (sourceUrl) params.set('source_url', sourceUrl);
+        const resp = await fetch('/api/skills/catalog?' + params.toString());
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        box.replaceChildren();
+        if (data.warning) {
+          const w = document.createElement('div');
+          w.style.cssText = 'padding:0.45rem 0.75rem; color:var(--amber); font-size:0.75rem;';
+          w.textContent = '⚠️ ' + data.warning;
+          box.appendChild(w);
+        }
+        const entries = data.entries || [];
+        if (entries.length === 0) {
+          const empty = document.createElement('div');
+          empty.style.cssText = 'padding:0.65rem; color:var(--text-muted); font-size:0.8rem;';
+          empty.textContent = 'Aucun skill trouvé pour cette requête.';
+          box.appendChild(empty);
+          return;
+        }
+        entries.forEach(entry => {
+          const row = document.createElement('div');
+          row.className = 'catalog-row';
+          const left = document.createElement('div');
+          const title = document.createElement('div');
+          title.innerHTML = '';
+          const strong = document.createElement('strong');
+          strong.className = 'mono';
+          strong.style.color = 'var(--accent-cyan)';
+          strong.textContent = entry.id;
+          const badge = document.createElement('span');
+          badge.className = 'badge-pill';
+          badge.style.cssText = 'margin-left:0.45rem; font-size:0.65rem; background:rgba(255,255,255,0.08); color:#cbd5e1;';
+          badge.textContent = entry.source + (entry.version ? ' v' + entry.version : '');
+          title.appendChild(strong);
+          title.appendChild(badge);
+          const desc = document.createElement('div');
+          desc.style.cssText = 'font-size:0.74rem; color:var(--text-muted);';
+          desc.textContent = entry.description || '';
+          left.appendChild(title);
+          left.appendChild(desc);
+
+          const btnAdd = document.createElement('button');
+          btnAdd.className = 'btn-copy';
+          btnAdd.style.cssText = 'padding:0.25rem 0.6rem; font-size:0.75rem; white-space:nowrap;';
+          const already = capDraftSkills.includes(entry.id);
+          btnAdd.textContent = already ? '✓ Ajouté' : '+ Ajouter';
+          btnAdd.disabled = already;
+          btnAdd.addEventListener('click', () => {
+            if (!capDraftSkills.includes(entry.id)) {
+              capDraftSkills.push(entry.id);
+              renderCapActiveSkills();
+              btnAdd.textContent = '✓ Ajouté';
+              btnAdd.disabled = true;
+            }
+          });
+          row.appendChild(left);
+          row.appendChild(btnAdd);
+          box.appendChild(row);
+        });
+      } catch (e) {
+        box.textContent = 'Erreur recherche catalogue: ' + e.message;
+      }
+    }
+
+    function renderDiffLines(diffText) {
+      const box = document.getElementById('capDiffPreview');
+      box.replaceChildren();
+      box.style.display = 'block';
+      if (!diffText || !diffText.trim()) {
+        box.textContent = 'Aucune différence détectée.';
+        return;
+      }
+      diffText.split('\n').forEach(line => {
+        const span = document.createElement('span');
+        if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) {
+          span.className = 'diff-hdr';
+        } else if (line.startsWith('+')) {
+          span.className = 'diff-add';
+        } else if (line.startsWith('-')) {
+          span.className = 'diff-del';
+        } else {
+          span.className = 'diff-ctx';
+        }
+        span.textContent = line;
+        box.appendChild(span);
+      });
+    }
+
+    async function previewGitOpsChanges() {
+      if (!capSelectedAgent) return;
+      const statusEl = document.getElementById('capGitOpsStatus');
+      statusEl.style.color = 'var(--text-muted)';
+      statusEl.textContent = 'Calcul du diff GitOps en cours...';
+      try {
+        const resp = await fetch('/api/agents/' + encodeURIComponent(capSelectedAgent.name) + '/capabilities/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ skills: capDraftSkills, git_repos: capDraftRepos })
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+        statusEl.style.color = data.has_changes ? 'var(--accent-cyan)' : 'var(--text-muted)';
+        statusEl.textContent = data.has_changes
+          ? 'Diff prêt pour ' + data.target_repo + ' (' + data.target_path + ')'
+          : 'Aucune modification par rapport à main.';
+        renderDiffLines(data.diff);
+      } catch (e) {
+        statusEl.style.color = 'var(--ruby)';
+        statusEl.textContent = 'Erreur aperçu diff: ' + e.message;
+      }
+    }
+
+    async function submitGitOpsPr() {
+      if (!capSelectedAgent) return;
+      const statusEl = document.getElementById('capGitOpsStatus');
+      statusEl.style.color = 'var(--text-muted)';
+      statusEl.textContent = 'Création de la PR GitOps sur JZacharie/jo3...';
+      try {
+        const resp = await fetch('/api/agents/' + encodeURIComponent(capSelectedAgent.name) + '/capabilities/pr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ skills: capDraftSkills, git_repos: capDraftRepos })
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+        statusEl.replaceChildren();
+        statusEl.style.color = 'var(--emerald)';
+        const msg = document.createElement('span');
+        msg.textContent = '✅ PR #' + data.pr_number + ' créée : ';
+        const link = document.createElement('a');
+        link.href = data.pr_url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.style.cssText = 'color:var(--accent-cyan); text-decoration:underline;';
+        link.textContent = data.pr_url;
+        statusEl.appendChild(msg);
+        statusEl.appendChild(link);
+        if (data.diff) renderDiffLines(data.diff);
+      } catch (e) {
+        statusEl.style.color = 'var(--ruby)';
+        statusEl.textContent = 'Erreur création PR: ' + e.message;
+      }
+    }
+
+    document.getElementById('btnReloadCapabilities').addEventListener('click', loadCapabilitiesData);
+    document.getElementById('capAgentFilter').addEventListener('input', renderCapAgentList);
+    document.getElementById('btnSearchSkills').addEventListener('click', searchSkillsCatalog);
+    document.getElementById('btnPreviewGitOps').addEventListener('click', previewGitOpsChanges);
+    document.getElementById('btnSubmitGitOpsPr').addEventListener('click', submitGitOpsPr);
   </script>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        routing::{get, post},
+        Router,
+    };
+    use std::collections::HashMap;
+
+    async fn build_test_web_state() -> Arc<WebState> {
+        let metrics = Arc::new(MetricsStore::new());
+        metrics
+            .register_agent_full(
+                "agent-code-reviewer",
+                "Gemini 4 Hydrogen (Medium)",
+                "Code Reviewer Section 9",
+                vec!["codebase-memory-mcp".to_string()],
+                Some("Prompt test".to_string()),
+                None,
+                Some(8),
+                HashMap::new(),
+                Some(vec![
+                    "find-skills".to_string(),
+                    "addyosmani/agent-skills@security-and-hardening".to_string(),
+                ]),
+                Some(vec![crate::k8s::AgentGitRepo {
+                    url: "https://github.com/JZacharie/amaraki-agent-memory.git".to_string(),
+                    name: Some("wiki".to_string()),
+                    branch: Some("main".to_string()),
+                    path: Some("wiki".to_string()),
+                    writable: Some(true),
+                    secret_ref: None,
+                    token_key: None,
+                }]),
+            )
+            .await;
+        metrics
+            .set_agent_runtime_metadata(
+                "agent-code-reviewer",
+                Some("antigravity".to_string()),
+                Some("Medium".to_string()),
+                None,
+                Some(1800),
+            )
+            .await;
+
+        Arc::new(WebState {
+            metrics,
+            auth: Arc::new(AuthConfig::from_env()),
+            namespace: "amaraki-qa".to_string(),
+            k8s_client: None,
+            agent_runner_image: "ghcr.io/jzacharie/opencode:latest".to_string(),
+            slack_notifier: Arc::new(SlackNotifier::new()),
+            gradium_tts: Arc::new(crate::tts::GradiumTts::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_web_capabilities_endpoints() {
+        let state = build_test_web_state().await;
+        let app = Router::new()
+            .route("/api/agents/:name/config", get(agent_config_handler))
+            .route("/api/agents/capabilities", get(agents_capabilities_handler))
+            .route("/api/skills/catalog", get(skills_catalog_handler))
+            .route(
+                "/api/agents/:name/capabilities/preview",
+                post(preview_agent_capabilities_handler),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // 1. GET /api/agents/:name/config
+        let cfg_resp = client
+            .get(format!("{}/api/agents/agent-code-reviewer/config", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let cfg_json: serde_json::Value = cfg_resp.json().await.unwrap();
+        assert_eq!(cfg_json["engine"], "antigravity");
+        assert_eq!(cfg_json["thinking"], "Medium");
+        assert_eq!(cfg_json["active_deadline_seconds"], 1800);
+        assert_eq!(cfg_json["memory"]["wiki_repo_attached"], true);
+        assert_eq!(cfg_json["memory"]["wiki_writable"], true);
+        assert!(cfg_json["known_git_repos"].as_array().unwrap().len() >= 11);
+
+        // 2. GET /api/agents/capabilities
+        let caps_resp = client
+            .get(format!("{}/api/agents/capabilities", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(caps_resp.status(), StatusCode::OK);
+        let caps_json: serde_json::Value = caps_resp.json().await.unwrap();
+        assert_eq!(caps_json["count"], 1);
+        assert_eq!(caps_json["agents"][0]["name"], "agent-code-reviewer");
+
+        // 3. GET /api/skills/catalog?source=builtin&q=find
+        let cat_resp = client
+            .get(format!("{}/api/skills/catalog?source=builtin&q=find", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cat_resp.status(), StatusCode::OK);
+        let cat_json: serde_json::Value = cat_resp.json().await.unwrap();
+        assert_eq!(cat_json["entries"][0]["id"], "find-skills");
+
+        // 4. POST /api/agents/:name/capabilities/preview rejects invalid name
+        let bad_resp = client
+            .post(format!("{}/api/agents/bad$name/capabilities/preview", base))
+            .json(&serde_json::json!({ "skills": ["find-skills"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_dashboard_html_contains_capabilities_portal() {
+        assert!(DASHBOARD_HTML.contains("view-capabilities"));
+        assert!(DASHBOARD_HTML.contains("capGitReposList"));
+        assert!(DASHBOARD_HTML.contains("capSkillsCatalog"));
+        assert!(DASHBOARD_HTML.contains("btnPreviewGitOps"));
+        assert!(DASHBOARD_HTML.contains("btnSubmitGitOpsPr"));
+    }
+}
