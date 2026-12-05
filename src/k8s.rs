@@ -407,7 +407,6 @@ pub async fn spawn_agent_job(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 const ENV_AUDIT_SCRIPT: &str = r#"
 python3 -c '
 import os, re
@@ -423,6 +422,113 @@ for k in sorted(os.environ.keys()):
 '
 "#;
 
+const GIT_PUSH_CHECK_PYTHON: &str = r#"
+import os, json, subprocess, time
+
+raw = os.environ.get('AGENT_GIT_REPOS', '[]')
+try:
+    repos = json.loads(raw)
+except Exception:
+    repos = []
+
+workspace = os.path.expanduser('~/workspace')
+job_id = os.environ.get('AMARAKI_JOB_ID') or os.environ.get('ARAMAKI_JOB_ID') or 'job-unknown'
+agent_name = os.environ.get('AGENT_NAME') or 'agent'
+
+for r in repos:
+    if not r.get('writable', False):
+        continue
+    name = r.get('name') or 'repo'
+    url = r.get('url', '')
+    branch = r.get('branch') or 'main'
+    rel_path = r.get('path') or name
+    target_dir = os.path.join(workspace, rel_path)
+    if not os.path.exists(target_dir):
+        continue
+
+    is_wiki = (name == 'wiki' or 'amaraki-agent-memory' in url)
+    if not is_wiki and agent_name in ('antigravity-pr-updater', 'antigravity-dev'):
+        print(f'==> Auto-push ignoré pour [{name}] (géré explicitement via branches/PR par {agent_name})')
+        continue
+
+    head_res = subprocess.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=target_dir, capture_output=True, text=True)
+    current_branch = head_res.stdout.strip()
+    if current_branch and current_branch != branch and not is_wiki:
+        print(f'==> Auto-push ignoré pour [{name}] : branche active {current_branch} != {branch}')
+        continue
+
+    # 1. Configurer le remote authentifié en amont (pour fetch, pull --rebase et push)
+    token_key = r.get('token_key') or r.get('tokenKey') or 'GITHUB_TOKEN'
+    token = os.environ.get(token_key) or os.environ.get('GITHUB_TOKEN') or os.environ.get('GIT_TOKEN')
+    if token and 'https://' in url and '@' not in url:
+        push_url = url.replace('https://', f'https://x-access-token:{token}@')
+        subprocess.run(['git', 'remote', 'set-url', 'origin', push_url], cwd=target_dir)
+
+    # 2. Commiter d'éventuelles modifications locales non commitées avant pull --rebase
+    committed_now = False
+    status = subprocess.run(['git', 'status', '--porcelain'], cwd=target_dir, capture_output=True, text=True)
+    if status.stdout.strip():
+        print(f'==> Modifications détectées dans [{name}], commit en cours...')
+        subprocess.run(['git', 'add', '-A'], cwd=target_dir)
+        commit_msg = f'chore({agent_name}): update wiki memory and knowledge [{job_id}]'
+        commit_res = subprocess.run(['git', 'commit', '-m', commit_msg], cwd=target_dir, capture_output=True, text=True)
+        if commit_res.returncode == 0:
+            committed_now = True
+
+    # 3. Détecter les commits locaux en avance sur origin/{branch}
+    subprocess.run(['git', 'fetch', 'origin', branch], cwd=target_dir, capture_output=True, text=True)
+    ahead_res = subprocess.run(['git', 'rev-list', '--count', f'origin/{branch}..HEAD'], cwd=target_dir, capture_output=True, text=True)
+    ahead_count = 0
+    if ahead_res.returncode == 0:
+        try:
+            ahead_count = int(ahead_res.stdout.strip() or '0')
+        except ValueError:
+            ahead_count = 0
+
+    if not committed_now and ahead_count == 0 and ahead_res.returncode == 0:
+        print(f'==> Aucune modification dans [{name}]')
+        continue
+
+    # 4. Boucle fetch + pull --rebase + push avec retry sur push concurrent
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        fetch_res = subprocess.run(['git', 'fetch', 'origin', branch], cwd=target_dir, capture_output=True, text=True)
+        if fetch_res.returncode != 0:
+            print(f'⚠️ Échec du fetch vers {name} (tentative {attempt}/{max_attempts}): {fetch_res.stderr.strip()}')
+
+        pull_res = subprocess.run(['git', 'pull', '--rebase', 'origin', branch], cwd=target_dir, capture_output=True, text=True)
+        if pull_res.returncode != 0:
+            err_msg = (pull_res.stderr or pull_res.stdout or '').strip()
+            print(f'⚠️ Conflit ou échec lors du git pull --rebase sur {name} (tentative {attempt}/{max_attempts}): {err_msg}')
+            subprocess.run(['git', 'rebase', '--abort'], cwd=target_dir, capture_output=True, text=True)
+
+            # Stratégie de secours : merge en conservant les modifications locales de mémoire
+            merge_res = subprocess.run(
+                ['git', 'pull', '--no-rebase', '--no-edit', '-X', 'ours', 'origin', branch],
+                cwd=target_dir,
+                capture_output=True,
+                text=True,
+            )
+            if merge_res.returncode != 0:
+                merge_err = (merge_res.stderr or merge_res.stdout or '').strip()
+                print(f'⚠️ Échec de la résolution de secours (-X ours) sur {name}: {merge_err}')
+                subprocess.run(['git', 'merge', '--abort'], cwd=target_dir, capture_output=True, text=True)
+                break
+
+        push_res = subprocess.run(['git', 'push', 'origin', branch], cwd=target_dir, capture_output=True, text=True)
+        if push_res.returncode == 0:
+            print(f'✅ Succès du push vers {name} ({branch})')
+            break
+
+        push_err = push_res.stderr.strip()
+        if attempt < max_attempts:
+            print(f'⚠️ Push rejeté vers {name} (tentative {attempt}/{max_attempts}), nouvelle tentative après rebase: {push_err}')
+            time.sleep(attempt)
+        else:
+            print(f'⚠️ Échec du push vers {name} après {max_attempts} tentatives: {push_err}')
+"#;
+
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn_agent_job_with_context(
     client: &kube::Client,
     ns: &str,
@@ -796,6 +902,16 @@ pub async fn spawn_agent_job_with_context(
         }
     }
 
+    // Inject traceparent & prompt_hash for end-to-end AI-DLC audit correlation
+    let traceparent = crate::mnemosyne::current_or_new_traceparent();
+    let prompt_hash = crate::mnemosyne::compute_prompt_hash(prompt);
+    if !env_list
+        .iter()
+        .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("TRACEPARENT"))
+    {
+        env_list.push(json!({ "name": "TRACEPARENT", "value": traceparent }));
+    }
+
     let job_manifest: Job = serde_json::from_value(json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -805,6 +921,10 @@ pub async fn spawn_agent_job_with_context(
             "labels": {
                 "app.kubernetes.io/managed-by": "amaraki",
                 "agent-name": safe_agent_name
+            },
+            "annotations": {
+                "amaraki.section9/traceparent": traceparent,
+                "amaraki.section9/prompt-hash": prompt_hash
             }
         },
         "spec": {
@@ -1345,63 +1465,7 @@ if [ -n "$AGENT_GIT_REPOS" ]; then
   TS_PUSH=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   echo "[$TS_PUSH] [GIT_PUSH_CHECK] 📤 Vérification des modifications pour les dépôts inscriptibles..."
 
-  python3 -c "
-import os, json, subprocess
-
-raw = os.environ.get('AGENT_GIT_REPOS', '[]')
-try:
-    repos = json.loads(raw)
-except Exception:
-    repos = []
-
-workspace = os.path.expanduser('~/workspace')
-job_id = os.environ.get('AMARAKI_JOB_ID') or os.environ.get('ARAMAKI_JOB_ID') or 'job-unknown'
-agent_name = os.environ.get('AGENT_NAME') or 'agent'
-
-for r in repos:
-    if not r.get('writable', False):
-        continue
-    name = r.get('name') or 'repo'
-    url = r.get('url', '')
-    branch = r.get('branch') or 'main'
-    rel_path = r.get('path') or name
-    target_dir = os.path.join(workspace, rel_path)
-    if not os.path.exists(target_dir):
-        continue
-
-    is_wiki = (name == 'wiki' or 'amaraki-agent-memory' in url)
-    if not is_wiki and agent_name in ('antigravity-pr-updater', 'antigravity-dev'):
-        print(f'==> Auto-push ignoré pour [{name}] (géré explicitement via branches/PR par {agent_name})')
-        continue
-
-    head_res = subprocess.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=target_dir, capture_output=True, text=True)
-    current_branch = head_res.stdout.strip()
-    if current_branch and current_branch != branch and not is_wiki:
-        print(f'==> Auto-push ignoré pour [{name}] : branche active {current_branch} != {branch}')
-        continue
-
-    status = subprocess.run(['git', 'status', '--porcelain'], cwd=target_dir, capture_output=True, text=True)
-    if status.stdout.strip():
-        print(f'==> Modifications détectées dans [{name}], commit et push en cours...')
-        subprocess.run(['git', 'add', '-A'], cwd=target_dir)
-        commit_msg = f'chore({agent_name}): update wiki memory and knowledge [{job_id}]'
-        subprocess.run(['git', 'commit', '-m', commit_msg], cwd=target_dir)
-
-        # Assure l'URL avec token pour le push
-        token_key = r.get('token_key') or r.get('tokenKey') or 'GITHUB_TOKEN'
-        token = os.environ.get(token_key) or os.environ.get('GITHUB_TOKEN') or os.environ.get('GIT_TOKEN')
-        if token and 'https://' in url and '@' not in url:
-            push_url = url.replace('https://', f'https://x-access-token:{token}@')
-            subprocess.run(['git', 'remote', 'set-url', 'origin', push_url], cwd=target_dir)
-
-        push_res = subprocess.run(['git', 'push', 'origin', branch], cwd=target_dir, capture_output=True, text=True)
-        if push_res.returncode == 0:
-            print(f'✅ Succès du push vers {name} ({branch})')
-        else:
-            print(f'⚠️ Échec du push vers {name}: {push_res.stderr.strip()}')
-    else:
-        print(f'==> Aucune modification dans [{name}]')
-"
+  python3 -c "__GIT_PUSH_CHECK_PYTHON__"
 fi
 
 SEC_END=$(date +%s)
@@ -1469,7 +1533,9 @@ echo "[$TS_END] [AGENT_COMPLETED] 🏁 Fin d'exécution de l'agent"
 echo "[$TS_END] [PERF] Durée totale : ${DURATION}s | Code de sortie : ${EXIT_CODE}"
 echo "================================================================================"
 exit $EXIT_CODE
-"#.trim().replace("__ENV_AUDIT__", ENV_AUDIT_SCRIPT.trim())
+"#.trim()
+    .replace("__ENV_AUDIT__", ENV_AUDIT_SCRIPT.trim())
+    .replace("__GIT_PUSH_CHECK_PYTHON__", GIT_PUSH_CHECK_PYTHON)
                         ],
                         "securityContext": {
                             "runAsNonRoot": true,
@@ -1501,7 +1567,16 @@ exit $EXIT_CODE
     Ok(job_id)
 }
 
-fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
+struct ExtractedJobMetadata {
+    agent_name: String,
+    model: String,
+    channel: String,
+    prompt: String,
+    traceparent: Option<String>,
+    prompt_hash: Option<String>,
+}
+
+fn extract_job_metadata(job: &Job) -> ExtractedJobMetadata {
     let mut agent_name = job
         .metadata
         .labels
@@ -1512,6 +1587,18 @@ fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
     let mut model = "unknown".to_string();
     let mut channel = "#ai".to_string();
     let mut prompt = String::new();
+    let mut traceparent = job
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("amaraki.section9/traceparent"))
+        .cloned();
+    let prompt_hash = job
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("amaraki.section9/prompt-hash"))
+        .cloned();
 
     if let Some(container) = job
         .spec
@@ -1527,6 +1614,9 @@ fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
                         "AGENT_MODEL" if !val.is_empty() => model = val.to_string(),
                         "SLACK_CHANNEL" if !val.is_empty() => channel = val.to_string(),
                         "USER_PROMPT" => prompt = val.to_string(),
+                        "TRACEPARENT" if !val.is_empty() && traceparent.is_none() => {
+                            traceparent = Some(val.to_string())
+                        }
                         _ => {}
                     }
                 }
@@ -1534,7 +1624,14 @@ fn extract_job_metadata(job: &Job) -> (String, String, String, String) {
         }
     }
 
-    (agent_name, model, channel, prompt)
+    ExtractedJobMetadata {
+        agent_name,
+        model,
+        channel,
+        prompt,
+        traceparent,
+        prompt_hash,
+    }
 }
 
 pub async fn sync_jobs(
@@ -1589,7 +1686,15 @@ pub async fn sync_jobs(
                 };
 
                 if !metrics.has_execution_report(&name).await {
-                    let (agent_name, model, channel, prompt) = extract_job_metadata(&job);
+                    let meta = extract_job_metadata(&job);
+                    let agent_name = meta.agent_name;
+                    let model = meta.model;
+                    let channel = meta.channel;
+                    let prompt = meta.prompt;
+                    let traceparent = meta.traceparent;
+                    let prompt_hash = meta
+                        .prompt_hash
+                        .or_else(|| Some(crate::mnemosyne::compute_prompt_hash(&prompt)));
                     let raw_logs = get_job_pod_logs(client, ns, &name)
                         .await
                         .unwrap_or_default();
@@ -1638,6 +1743,11 @@ pub async fn sync_jobs(
                             is_real_success: Some(analysis.is_real_success),
                             summary_note: Some(analysis.summary_note),
                             report_output: Some(report_output),
+                            traceparent,
+                            workflow_id: None,
+                            unit_id: None,
+                            phase: Some("operations".to_string()),
+                            prompt_hash,
                         })
                         .await;
                     metrics
@@ -1653,7 +1763,7 @@ pub async fn sync_jobs(
                     metrics
                         .record_agent_completion(&name, k8s_succeeded, duration)
                         .await;
-                    let (agent_name, _, _, _) = extract_job_metadata(&job);
+                    let agent_name = extract_job_metadata(&job).agent_name;
                     metrics
                         .dispatch_job_callback(
                             &name,
@@ -3153,5 +3263,260 @@ Erreur réseau lors de l'appel MCP.\n\
                 "sensitive value {leaked} leaked in:\n{stdout}"
             );
         }
+    }
+
+    #[test]
+    fn test_git_push_check_script_includes_pull_rebase_retry_and_ahead_detection() {
+        let script = GIT_PUSH_CHECK_PYTHON;
+        assert!(
+            !script.contains('"'),
+            "GIT_PUSH_CHECK_PYTHON must not contain double quotes because it is embedded inside python3 -c \"...\""
+        );
+        assert!(script.contains("'fetch'"), "Script must run git fetch");
+        assert!(
+            script.contains("'--rebase'"),
+            "Script must run git pull --rebase"
+        );
+        assert!(
+            script.contains("'--abort'"),
+            "Script must abort rebase on conflict"
+        );
+        assert!(
+            script.contains("'rev-list'") && script.contains("'--count'"),
+            "Script must check ahead commits via git rev-list --count"
+        );
+
+        let fetch_idx = script.find("'fetch'").unwrap();
+        let pull_idx = script.find("'--rebase'").unwrap();
+        let push_idx = script.find("'push'").unwrap();
+        assert!(
+            fetch_idx < pull_idx && pull_idx < push_idx,
+            "git fetch and git pull --rebase must appear before git push"
+        );
+    }
+
+    #[test]
+    fn test_git_push_check_python_concurrent_push_and_local_commits() {
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!("amaraki-git-test-{}", uuid::Uuid::new_v4()));
+        let home = base.join("home");
+        let workspace = home.join("workspace");
+        let remote_bare = base.join("remote.git");
+        let other_clone = base.join("other");
+        let wiki_clone = workspace.join("wiki");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let run = |cmd: &mut Command| {
+            let out = cmd.output().expect("command failed to spawn");
+            assert!(
+                out.status.success(),
+                "command {:?} failed: stdout={} stderr={}",
+                cmd,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Init bare remote on main and seed initial commit
+        run(Command::new("git").args([
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            remote_bare.to_str().unwrap(),
+        ]));
+        run(Command::new("git").args([
+            "clone",
+            remote_bare.to_str().unwrap(),
+            other_clone.to_str().unwrap(),
+        ]));
+        run(Command::new("git").current_dir(&other_clone).args([
+            "config",
+            "user.email",
+            "test@example.com",
+        ]));
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["config", "user.name", "Test"]));
+        std::fs::write(other_clone.join("README.md"), "init\n").unwrap();
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["add", "-A"]));
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["commit", "-m", "init"]));
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["push", "-u", "origin", "main"]));
+
+        // 2. Clone wiki_clone for our agent
+        run(Command::new("git").args([
+            "clone",
+            remote_bare.to_str().unwrap(),
+            wiki_clone.to_str().unwrap(),
+        ]));
+        run(Command::new("git").current_dir(&wiki_clone).args([
+            "config",
+            "user.email",
+            "agent@example.com",
+        ]));
+        run(Command::new("git")
+            .current_dir(&wiki_clone)
+            .args(["config", "user.name", "Agent"]));
+
+        // 3. Concurrent agent pushes a commit to origin/main
+        std::fs::write(other_clone.join("other-agent.md"), "from other agent\n").unwrap();
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["add", "-A"]));
+        run(Command::new("git").current_dir(&other_clone).args([
+            "commit",
+            "-m",
+            "other agent update",
+        ]));
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["push", "origin", "main"]));
+
+        // 4. Our agent creates an uncommitted change in wiki_clone
+        std::fs::write(wiki_clone.join("my-memory.md"), "my memory\n").unwrap();
+
+        let repos_json = serde_json::json!([{
+            "name": "wiki",
+            "url": remote_bare.to_str().unwrap(),
+            "branch": "main",
+            "path": "wiki",
+            "writable": true
+        }])
+        .to_string();
+
+        let py_out = Command::new("python3")
+            .args(["-c", GIT_PUSH_CHECK_PYTHON])
+            .env("HOME", &home)
+            .env("AGENT_GIT_REPOS", &repos_json)
+            .env("AGENT_NAME", "test-agent")
+            .env("AMARAKI_JOB_ID", "job-1")
+            .output()
+            .expect("python3 failed");
+
+        let stdout = String::from_utf8_lossy(&py_out.stdout);
+        let stderr = String::from_utf8_lossy(&py_out.stderr);
+        assert!(
+            py_out.status.success(),
+            "python3 failed: stdout={} stderr={}",
+            stdout,
+            stderr
+        );
+        assert!(
+            stdout.contains("Succès du push vers wiki"),
+            "Expected successful push after rebase, got stdout={}\nstderr={}",
+            stdout,
+            stderr
+        );
+
+        // 5. Verify pre-existing local commit (clean working tree) is also pushed when origin advances
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["pull", "--rebase", "origin", "main"]));
+        std::fs::write(other_clone.join("other-agent-2.md"), "second\n").unwrap();
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["add", "-A"]));
+        run(Command::new("git").current_dir(&other_clone).args([
+            "commit",
+            "-m",
+            "other agent update 2",
+        ]));
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["push", "origin", "main"]));
+
+        std::fs::write(wiki_clone.join("precommitted.md"), "committed by agent\n").unwrap();
+        run(Command::new("git")
+            .current_dir(&wiki_clone)
+            .args(["add", "-A"]));
+        run(Command::new("git").current_dir(&wiki_clone).args([
+            "commit",
+            "-m",
+            "agent manual commit",
+        ]));
+
+        let py_out2 = Command::new("python3")
+            .args(["-c", GIT_PUSH_CHECK_PYTHON])
+            .env("HOME", &home)
+            .env("AGENT_GIT_REPOS", &repos_json)
+            .env("AGENT_NAME", "test-agent")
+            .env("AMARAKI_JOB_ID", "job-2")
+            .output()
+            .expect("python3 failed");
+        let stdout2 = String::from_utf8_lossy(&py_out2.stdout);
+        assert!(
+            stdout2.contains("Succès du push vers wiki"),
+            "Expected pre-committed local commit to be pushed, got stdout={}",
+            stdout2
+        );
+
+        // 6. Verify rebase conflict does not leave repo in REBASING state
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["pull", "--rebase", "origin", "main"]));
+        std::fs::write(other_clone.join("conflict.md"), "remote version\n").unwrap();
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["add", "-A"]));
+        run(Command::new("git").current_dir(&other_clone).args([
+            "commit",
+            "-m",
+            "remote conflict",
+        ]));
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["push", "origin", "main"]));
+
+        run(Command::new("git")
+            .current_dir(&wiki_clone)
+            .args(["pull", "--rebase", "origin", "main"]));
+        // Wait: pull --rebase just synced conflict.md; now let's create a real divergence on conflict.md
+        std::fs::write(other_clone.join("conflict.md"), "remote diverged\n").unwrap();
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["add", "-A"]));
+        run(Command::new("git").current_dir(&other_clone).args([
+            "commit",
+            "-m",
+            "remote diverged",
+        ]));
+        run(Command::new("git")
+            .current_dir(&other_clone)
+            .args(["push", "origin", "main"]));
+
+        std::fs::write(wiki_clone.join("conflict.md"), "local diverged\n").unwrap();
+        let py_out3 = Command::new("python3")
+            .args(["-c", GIT_PUSH_CHECK_PYTHON])
+            .env("HOME", &home)
+            .env("AGENT_GIT_REPOS", &repos_json)
+            .env("AGENT_NAME", "test-agent")
+            .env("AMARAKI_JOB_ID", "job-3")
+            .output()
+            .expect("python3 failed");
+        let stdout3 = String::from_utf8_lossy(&py_out3.stdout);
+        assert!(
+            py_out3.status.success(),
+            "Conflict run should not crash python3: {}",
+            stdout3
+        );
+        assert!(
+            !wiki_clone.join(".git/rebase-merge").exists()
+                && !wiki_clone.join(".git/rebase-apply").exists(),
+            "Repo must NOT be left in REBASING state after conflict"
+        );
+        assert!(
+            stdout3.contains("Succès du push vers wiki"),
+            "Fallback merge -X ours should resolve conflict and push local memory: {}",
+            stdout3
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
