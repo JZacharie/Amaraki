@@ -235,6 +235,8 @@ pub async fn trigger_handler(
         .unwrap_or("api-v1")
         .to_string();
     let effective_prompt = build_effective_prompt(&payload);
+    let issue_ctx =
+        crate::metrics::extract_issue_context(payload.context.as_ref(), &effective_prompt);
 
     info!(
         "[TRIGGER] 🚀 Déclenchement API v1: agent='{}', source='{}', session='{}', callback={}",
@@ -281,7 +283,7 @@ pub async fn trigger_handler(
                 .into_response();
         }
 
-        match k8s::spawn_agent_job(
+        match k8s::spawn_agent_job_with_issue(
             client,
             &state.namespace,
             &state.agent_runner_image,
@@ -290,6 +292,7 @@ pub async fn trigger_handler(
             &channel,
             &thread_id,
             &state.metrics,
+            issue_ctx.as_ref(),
         )
         .await
         {
@@ -357,6 +360,12 @@ pub async fn trigger_handler(
                 &effective_prompt,
             )
             .await;
+        if issue_ctx.is_some() {
+            state
+                .metrics
+                .set_execution_context(&sim_id, issue_ctx, None)
+                .await;
+        }
 
         let metrics_clone = state.metrics.clone();
         let sim_id_clone = sim_id.clone();

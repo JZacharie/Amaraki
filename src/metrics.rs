@@ -18,6 +18,257 @@ pub enum ExecutionStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct IssueContext {
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl IssueContext {
+    pub fn is_empty(&self) -> bool {
+        self.repo.is_none()
+            && self.number.is_none()
+            && self.url.is_none()
+            && self.title.is_none()
+            && self.source.is_none()
+    }
+}
+
+/// Extrait les métadonnées d'issue GitHub depuis le contexte structuré du trigger
+/// et/ou par parsing de repli du prompt (`[Contexte: {...}]`, URL GitHub, `Owner/Repo#123`).
+pub fn extract_issue_context(
+    context: Option<&serde_json::Value>,
+    prompt: &str,
+) -> Option<IssueContext> {
+    let mut ctx = IssueContext::default();
+
+    if let Some(serde_json::Value::Object(map)) = context {
+        apply_context_map(&mut ctx, map);
+    }
+
+    // Fallback: parse `[Contexte: {...}]` embedded in the prompt
+    if ctx.repo.is_none() || ctx.number.is_none() || ctx.url.is_none() || ctx.source.is_none() {
+        if let Some(embedded_map) = extract_embedded_context_json(prompt) {
+            apply_context_map(&mut ctx, &embedded_map);
+        }
+    }
+
+    // Fallback: parse `https://github.com/<owner>/<repo>/issues/<num>`
+    if ctx.url.is_none() || ctx.repo.is_none() || ctx.number.is_none() {
+        if let Some((repo, num, url)) = parse_github_issue_url(prompt) {
+            if ctx.repo.is_none() {
+                ctx.repo = Some(repo);
+            }
+            if ctx.number.is_none() {
+                ctx.number = Some(num);
+            }
+            if ctx.url.is_none() {
+                ctx.url = Some(url);
+            }
+        }
+    }
+
+    // Fallback: parse `<owner>/<repo>#<num>` (ex: `JZacharie/Amaraki#30`)
+    if ctx.repo.is_none() || ctx.number.is_none() {
+        if let Some((repo, num)) = parse_repo_hash_issue(prompt) {
+            if ctx.repo.is_none() {
+                ctx.repo = Some(repo);
+            }
+            if ctx.number.is_none() {
+                ctx.number = Some(num);
+            }
+        }
+    }
+
+    // Fill missing URL from repo + number, or repo + number from URL
+    if ctx.url.is_none() {
+        if let (Some(repo), Some(num)) = (&ctx.repo, ctx.number) {
+            ctx.url = Some(format!("https://github.com/{}/issues/{}", repo, num));
+        }
+    } else if ctx.repo.is_none() || ctx.number.is_none() {
+        if let Some(url) = &ctx.url {
+            if let Some((repo, num, _)) = parse_github_issue_url(url) {
+                if ctx.repo.is_none() {
+                    ctx.repo = Some(repo);
+                }
+                if ctx.number.is_none() {
+                    ctx.number = Some(num);
+                }
+            }
+        }
+    }
+
+    if ctx.is_empty() {
+        None
+    } else {
+        Some(ctx)
+    }
+}
+
+fn apply_context_map(ctx: &mut IssueContext, map: &serde_json::Map<String, serde_json::Value>) {
+    if ctx.repo.is_none() {
+        ctx.repo = map
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    if ctx.number.is_none() {
+        ctx.number = map
+            .get("issue_number")
+            .or_else(|| map.get("number"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            });
+    }
+    if ctx.url.is_none() {
+        ctx.url = map
+            .get("issue_url")
+            .or_else(|| map.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    if ctx.title.is_none() {
+        ctx.title = map
+            .get("issue_title")
+            .or_else(|| map.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    if ctx.source.is_none() {
+        ctx.source = map
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+}
+
+fn extract_embedded_context_json(
+    prompt: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let marker = "[Contexte:";
+    let idx = prompt.find(marker)?;
+    let rest = prompt[idx + marker.len()..].trim_start();
+    let brace_start = rest.find('{')?;
+    let json_slice = &rest[brace_start..];
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut end_idx = None;
+    for (i, ch) in json_slice.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_idx = Some(i + ch.len_utf8());
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let candidate = &json_slice[..end_idx?];
+    match serde_json::from_str::<serde_json::Value>(candidate).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn parse_github_issue_url(text: &str) -> Option<(String, u64, String)> {
+    let prefix = "https://github.com/";
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(prefix) {
+        let start = search_from + rel;
+        let after = &text[start + prefix.len()..];
+        let mut parts = after.split('/');
+        let owner = parts.next().unwrap_or("");
+        let repo = parts.next().unwrap_or("");
+        let kind = parts.next().unwrap_or("");
+        let num_raw = parts.next().unwrap_or("");
+        let num_digits: String = num_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if is_valid_gh_ident(owner)
+            && is_valid_gh_ident(repo)
+            && kind == "issues"
+            && !num_digits.is_empty()
+        {
+            if let Ok(num) = num_digits.parse::<u64>() {
+                let repo_full = format!("{}/{}", owner, repo);
+                let clean_url = format!("https://github.com/{}/issues/{}", repo_full, num);
+                return Some((repo_full, num, clean_url));
+            }
+        }
+        search_from = start + prefix.len();
+    }
+    None
+}
+
+fn parse_repo_hash_issue(text: &str) -> Option<(String, u64)> {
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'#' {
+            continue;
+        }
+        let after = &text[idx + 1..];
+        let num_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if num_digits.is_empty() {
+            continue;
+        }
+        let num = match num_digits.parse::<u64>() {
+            Ok(n) if n > 0 => n,
+            _ => continue,
+        };
+        let before = &text[..idx];
+        let token_start = before
+            .rfind(|c: char| {
+                !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/')
+            })
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let repo_candidate = &before[token_start..];
+        if let Some((owner, repo)) = repo_candidate.split_once('/') {
+            if !repo.contains('/') && is_valid_gh_ident(owner) && is_valid_gh_ident(repo) {
+                return Some((format!("{}/{}", owner, repo), num));
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_gh_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionRecord {
     pub id: String,
@@ -37,6 +288,10 @@ pub struct ExecutionRecord {
     pub summary_note: Option<String>,
     #[serde(default)]
     pub report_output: Option<String>,
+    #[serde(default)]
+    pub issue: Option<IssueContext>,
+    #[serde(default)]
+    pub pod_name: Option<String>,
     #[serde(default)]
     pub traceparent: Option<String>,
     #[serde(default)]
@@ -695,6 +950,8 @@ impl MetricsStore {
             is_real_success: None,
             summary_note: None,
             report_output: None,
+            issue: extract_issue_context(None, prompt),
+            pod_name: None,
             traceparent: Some(traceparent),
             workflow_id: None,
             unit_id: None,
@@ -906,6 +1163,12 @@ impl MetricsStore {
                     existing.report_output = record.report_output;
                     existing.status = record.status;
                 }
+                if existing.issue.is_none() {
+                    existing.issue = record.issue;
+                }
+                if existing.pod_name.is_none() {
+                    existing.pod_name = record.pod_name;
+                }
                 return;
             }
 
@@ -924,6 +1187,32 @@ impl MetricsStore {
     pub async fn get_recent_executions(&self) -> Vec<ExecutionRecord> {
         let recents = self.recent_executions.read().await;
         recents.iter().cloned().collect()
+    }
+
+    pub async fn get_running_executions(&self) -> Vec<ExecutionRecord> {
+        let recents = self.recent_executions.read().await;
+        recents
+            .iter()
+            .filter(|e| e.status == ExecutionStatus::Running)
+            .cloned()
+            .collect()
+    }
+
+    pub async fn set_execution_context(
+        &self,
+        job_id: &str,
+        issue: Option<IssueContext>,
+        pod_name: Option<String>,
+    ) {
+        let mut recents = self.recent_executions.write().await;
+        if let Some(exec) = recents.iter_mut().find(|e| e.id == job_id) {
+            if issue.is_some() {
+                exec.issue = issue;
+            }
+            if pod_name.is_some() {
+                exec.pod_name = pod_name;
+            }
+        }
     }
 
     pub async fn get_execution(&self, job_id: &str) -> Option<ExecutionRecord> {
@@ -1365,6 +1654,8 @@ mod tests {
                 is_real_success: Some(false),
                 summary_note: Some("Échec d'exécution".to_string()),
                 report_output: Some("Erreur test".to_string()),
+                issue: None,
+                pod_name: None,
                 traceparent: None,
                 workflow_id: None,
                 unit_id: None,
@@ -1406,6 +1697,8 @@ mod tests {
                 is_real_success: None,
                 summary_note: None,
                 report_output: None,
+                issue: None,
+                pod_name: None,
                 traceparent: None,
                 workflow_id: None,
                 unit_id: None,
@@ -1519,6 +1812,90 @@ mod tests {
         let pending = store.pending_decisions.read().await;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0]["job_id"], "job-offline-1");
+    }
+
+    #[test]
+    fn test_extract_issue_context_structured_and_fallbacks() {
+        let structured = serde_json::json!({
+            "repo": "JZacharie/Amaraki",
+            "issue_number": 30,
+            "issue_url": "https://github.com/JZacharie/Amaraki/issues/30",
+            "issue_title": "Exposer /api/jobs/running",
+            "source": "jira-pr-validator"
+        });
+        let ctx = extract_issue_context(Some(&structured), "Développe l'issue").unwrap();
+        assert_eq!(ctx.repo.as_deref(), Some("JZacharie/Amaraki"));
+        assert_eq!(ctx.number, Some(30));
+        assert_eq!(
+            ctx.url.as_deref(),
+            Some("https://github.com/JZacharie/Amaraki/issues/30")
+        );
+        assert_eq!(ctx.title.as_deref(), Some("Exposer /api/jobs/running"));
+        assert_eq!(ctx.source.as_deref(), Some("jira-pr-validator"));
+
+        // Fallback 1: embedded [Contexte: {...}]
+        let prompt_ctx = "Traite l'issue\n\n[Contexte: {\"issue_number\":42,\"repo\":\"JZacharie/jo3\",\"source\":\"jira-pr-validator\"}]";
+        let ctx2 = extract_issue_context(None, prompt_ctx).unwrap();
+        assert_eq!(ctx2.repo.as_deref(), Some("JZacharie/jo3"));
+        assert_eq!(ctx2.number, Some(42));
+        assert_eq!(
+            ctx2.url.as_deref(),
+            Some("https://github.com/JZacharie/jo3/issues/42")
+        );
+        assert_eq!(ctx2.source.as_deref(), Some("jira-pr-validator"));
+
+        // Fallback 2: Owner/Repo#123 in prompt
+        let ctx3 =
+            extract_issue_context(None, "Traite exclusivement JZacharie/Amaraki#30 svp").unwrap();
+        assert_eq!(ctx3.repo.as_deref(), Some("JZacharie/Amaraki"));
+        assert_eq!(ctx3.number, Some(30));
+        assert_eq!(
+            ctx3.url.as_deref(),
+            Some("https://github.com/JZacharie/Amaraki/issues/30")
+        );
+
+        // Fallback 3: GitHub issue URL in prompt
+        let ctx4 = extract_issue_context(
+            None,
+            "Voir https://github.com/JZacharie/helmscharts/issues/251 pour le RBAC.",
+        )
+        .unwrap();
+        assert_eq!(ctx4.repo.as_deref(), Some("JZacharie/helmscharts"));
+        assert_eq!(ctx4.number, Some(251));
+
+        // No issue info
+        assert!(extract_issue_context(None, "Bonjour, quel est le statut du cluster ?").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_running_executions_filters_active_only() {
+        let store = MetricsStore::new();
+        store
+            .record_agent_spawn(
+                "job-run-1",
+                "agent-issue-delivery",
+                "gemini-3-flash",
+                "#ai",
+                "Traite JZacharie/Amaraki#30",
+            )
+            .await;
+        store
+            .record_agent_spawn(
+                "job-done-1",
+                "batou",
+                "gemini-3-flash",
+                "#ops",
+                "Check pods",
+            )
+            .await;
+        store
+            .record_agent_completion("job-done-1", true, Some(3.0))
+            .await;
+
+        let running = store.get_running_executions().await;
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].id, "job-run-1");
+        assert_eq!(running[0].issue.as_ref().and_then(|i| i.number), Some(30));
     }
 
     #[tokio::test]
