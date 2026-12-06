@@ -152,7 +152,47 @@ pub async fn login_html_handler() -> Html<&'static str> {
 
 // Dashboard statistics API
 pub async fn dashboard_stats_handler(State(state): State<Arc<WebState>>) -> impl IntoResponse {
-    let summary = state.metrics.get_dashboard_summary(&state.namespace).await;
+    let mut summary = state.metrics.get_dashboard_summary(&state.namespace).await;
+
+    let running_indices: Vec<(usize, String, Option<String>, chrono::DateTime<chrono::Utc>)> =
+        summary
+            .recent_executions
+            .iter()
+            .enumerate()
+            .filter(|(_, exec)| exec.status == crate::metrics::ExecutionStatus::Running)
+            .map(|(idx, exec)| (idx, exec.id.clone(), exec.pod_name.clone(), exec.started_at))
+            .collect();
+
+    if !running_indices.is_empty() {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, job_id, pod_name, started_at) in running_indices {
+            join_set.spawn(async move {
+                let usage = tokio::time::timeout(
+                    std::time::Duration::from_millis(800),
+                    crate::openobserve::fetch_job_token_usage(
+                        None,
+                        None,
+                        &job_id,
+                        pod_name.as_deref(),
+                        started_at,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| crate::openobserve::TokenUsageSummary::unavailable());
+                (idx, usage)
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, usage)) = res {
+                if usage.available {
+                    if let Some(exec) = summary.recent_executions.get_mut(idx) {
+                        exec.token_usage = Some(usage);
+                    }
+                }
+            }
+        }
+    }
+
     Json(summary)
 }
 
@@ -2046,6 +2086,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <main>
     <div class="main-nav-tabs" role="tablist">
       <button class="main-nav-tab active" data-view="view-overview">📊 Vue d'ensemble & Observabilité</button>
+      <button class="main-nav-tab" data-view="view-executions">📜 Historique des Exécutions <span class="mono" style="font-size:0.75rem; color:var(--text-muted); margin-left:0.35rem;" id="jobsCount">0 jobs</span></button>
       <button class="main-nav-tab" data-view="view-capabilities">🧬 Capacités & Config Agents (Gits, Skills, Mémoires)</button>
     </div>
 
@@ -2134,33 +2175,6 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
             </table>
           </div>
         </div>
-
-        <!-- Recent Executions Panel -->
-        <div class="panel">
-          <div class="panel-header">
-            <div class="panel-title">
-              <span>📜 Historique des Exécutions Récentes</span>
-            </div>
-            <span class="mono" style="font-size:0.75rem; color:var(--text-muted);" id="jobsCount">0 jobs</span>
-          </div>
-          <div class="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th>ID Job</th>
-                  <th>Agent</th>
-                  <th>Canal</th>
-                  <th>Statut</th>
-                  <th>Durée</th>
-                  <th>Heure</th>
-                </tr>
-              </thead>
-              <tbody id="executionsTableBody">
-                <tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Aucune exécution récente.</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
       </div>
 
       <!-- Right Column: Models & Tools & Prometheus Links -->
@@ -2216,7 +2230,37 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     </div>
     </div><!-- /view-overview -->
 
-    <!-- View 2: Agent Capabilities & GitOps Config Portal -->
+    <!-- View 2: Executions History -->
+    <div id="view-executions" class="view-section">
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span>📜 Historique des Exécutions Récentes</span>
+          </div>
+        </div>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>ID Job</th>
+                <th>Agent</th>
+                <th>Canal</th>
+                <th>Statut</th>
+                <th>Durée</th>
+                <th>Tokens Entrée</th>
+                <th>Tokens Sortie</th>
+                <th>Heure</th>
+              </tr>
+            </thead>
+            <tbody id="executionsTableBody">
+              <tr><td colspan="8" style="text-align:center; color:var(--text-muted);">Aucune exécution récente.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div><!-- /view-executions -->
+
+    <!-- View 3: Agent Capabilities & GitOps Config Portal -->
     <div id="view-capabilities" class="view-section">
       <div class="cap-layout">
         <!-- Left Sidebar: Discovered Agents -->
@@ -2658,6 +2702,44 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       });
     }
 
+    function formatDurationSecs(secs) {
+      if (secs == null || Number.isNaN(secs) || secs < 0) return '--';
+      if (secs < 60) return secs.toFixed(1) + 's';
+      const total = Math.floor(secs);
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      if (h > 0) return h + 'h ' + String(m).padStart(2, '0') + 'm ' + String(s).padStart(2, '0') + 's';
+      return m + 'm ' + String(s).padStart(2, '0') + 's';
+    }
+
+    function formatExecutionDuration(exec) {
+      if (exec.duration_secs != null) {
+        return formatDurationSecs(exec.duration_secs);
+      }
+      if (exec.status === 'running' && exec.started_at) {
+        const startedMs = new Date(exec.started_at).getTime();
+        if (!Number.isNaN(startedMs)) {
+          const elapsed = Math.max(0, (Date.now() - startedMs) / 1000);
+          return formatDurationSecs(elapsed) + ' (en cours)';
+        }
+      }
+      return exec.status === 'running' ? 'en cours' : '--';
+    }
+
+    function createTokenCell(tokenUsage, field) {
+      const td = document.createElement('td');
+      td.className = 'mono';
+      if (tokenUsage && tokenUsage.available && typeof tokenUsage[field] === 'number') {
+        td.textContent = tokenUsage[field].toLocaleString('fr-FR');
+      } else {
+        td.style.color = 'var(--text-muted)';
+        td.textContent = '--';
+        td.title = 'Télémétrie OpenObserve indisponible';
+      }
+      return td;
+    }
+
     function renderExecutionsTable(executions) {
       const tbody = document.getElementById('executionsTableBody');
       tbody.replaceChildren();
@@ -2667,7 +2749,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       if (executions.length === 0) {
         const tr = document.createElement('tr');
         const td = document.createElement('td');
-        td.colSpan = 6;
+        td.colSpan = 8;
         td.style.textAlign = 'center';
         td.style.color = 'var(--text-muted)';
         td.textContent = 'Aucun job enregistré.';
@@ -2709,8 +2791,12 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         // Duration
         const tdDur = document.createElement('td');
         tdDur.className = 'mono';
-        tdDur.textContent = exec.duration_secs ? exec.duration_secs.toFixed(1) + 's' : 'en cours';
+        tdDur.textContent = formatExecutionDuration(exec);
         tr.appendChild(tdDur);
+
+        // Input / Output Tokens
+        tr.appendChild(createTokenCell(exec.token_usage, 'input_tokens'));
+        tr.appendChild(createTokenCell(exec.token_usage, 'output_tokens'));
 
         // Time
         const tdTime = document.createElement('td');
@@ -3683,6 +3769,28 @@ mod tests {
         assert!(DASHBOARD_HTML.contains("capSkillsCatalog"));
         assert!(DASHBOARD_HTML.contains("btnPreviewGitOps"));
         assert!(DASHBOARD_HTML.contains("btnSubmitGitOpsPr"));
+    }
+
+    #[test]
+    fn test_dashboard_html_moves_executions_to_dedicated_tab() {
+        assert!(DASHBOARD_HTML.contains(r#"data-view="view-executions""#));
+        assert!(DASHBOARD_HTML.contains(r#"id="jobsCount""#));
+        assert!(DASHBOARD_HTML.contains("<th>Tokens Entrée</th>"));
+        assert!(DASHBOARD_HTML.contains("<th>Tokens Sortie</th>"));
+        assert!(DASHBOARD_HTML.contains("input_tokens"));
+        assert!(DASHBOARD_HTML.contains("output_tokens"));
+
+        let overview_start = DASHBOARD_HTML.find(r#"id="view-overview""#).unwrap();
+        let overview_end = DASHBOARD_HTML.find("<!-- /view-overview -->").unwrap();
+        let overview_section = &DASHBOARD_HTML[overview_start..overview_end];
+        assert!(!overview_section.contains("executionsTableBody"));
+        assert!(!overview_section.contains("Historique des Exécutions Récentes"));
+
+        let exec_start = DASHBOARD_HTML.find(r#"id="view-executions""#).unwrap();
+        let exec_end = DASHBOARD_HTML.find("<!-- /view-executions -->").unwrap();
+        let exec_section = &DASHBOARD_HTML[exec_start..exec_end];
+        assert!(exec_section.contains("executionsTableBody"));
+        assert!(exec_section.contains("Historique des Exécutions Récentes"));
     }
 
     #[tokio::test]
