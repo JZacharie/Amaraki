@@ -1857,6 +1857,17 @@ poll_once()
   ATTEMPT_NUM=0
   OLD_IFS="$IFS"
   IFS=','
+  check_agy_saturated() {
+    IS_SATURATED=0
+    LOG_SIZE=$(wc -c < "$TMP_LOG" 2>/dev/null || echo 0)
+    if [ "$EXIT_CODE" -eq 0 ] && [ "$LOG_SIZE" -gt 400 ]; then
+      return
+    fi
+    if tail -n 25 "$TMP_LOG" 2>/dev/null | grep -qiE "resource_exhausted|you have exhausted your capacity|your quota will reset|model_capacity_exhausted|quota exceeded|rate.?limit exceeded|too many requests|http[/ ]*429|status[:= ]*429|weekly limit reached"; then
+      IS_SATURATED=1
+    fi
+  }
+
   for CAND_ACC in $ALL_CANDIDATES; do
     CAND_ACC=$(printf '%s' "$CAND_ACC" | tr -d '[:space:]')
     [ -z "$CAND_ACC" ] && continue
@@ -1893,10 +1904,7 @@ poll_once()
     esac
 
     exec_agy_with_stream
-    IS_SATURATED=0
-    if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded|weekly limit" "$TMP_LOG" 2>/dev/null; then
-      IS_SATURATED=1
-    fi
+    check_agy_saturated
     if [ "$EXIT_CODE" -eq 0 ] && [ "$IS_SATURATED" -eq 0 ]; then
       break
     fi
@@ -1908,10 +1916,7 @@ poll_once()
         echo "🔄 [$TS_MODEL] [AGY_MODEL_FALLBACK] Saturation/échec Gemini sur $CAND_ACC → bascule sur le profil Sonnet : $SONNET_MODEL"
         EFFECTIVE_MODEL="$SONNET_MODEL"
         exec_agy_with_stream
-        IS_SATURATED=0
-        if grep -qiE "resource_exhausted|quota|429|saturated|saturé|rate.?limit|exhausted|limit exceeded|capacity|overloaded|quota exceeded|weekly limit" "$TMP_LOG" 2>/dev/null; then
-          IS_SATURATED=1
-        fi
+        check_agy_saturated
         if [ "$EXIT_CODE" -eq 0 ] && [ "$IS_SATURATED" -eq 0 ]; then
           break
         fi
