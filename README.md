@@ -182,6 +182,8 @@ Local MCP servers run inside the agent Pod as user `developer` (uid 1000): their
 
 At startup, Amaraki discovers all ConfigMaps in the namespace and registers the agents. If none are found, default built-in agents are seeded.
 
+For Git/SSH authentication in agent Jobs (`opencode`, `antigravity-cli`), Amaraki uses `GITHUB_TOKEN` (HTTPS) by default and supports OpenSSH **Ed25519** keys (`SSH_PRIVATE_KEY` / `~/.ssh/id_ed25519`) with pinned `known_hosts` verification; legacy RSA/PEM keys are rejected. See [docs/security/ssh-ed25519-support.md](docs/security/ssh-ed25519-support.md).
+
 ---
 
 ### API Endpoints
@@ -386,6 +388,8 @@ Les skills sont automatiquement importés au démarrage du job via `npx -y skill
 Les serveurs MCP locaux s'exécutent dans le Pod de l'agent sous l'utilisateur `developer` (uid 1000) : leur répertoire de travail est `/home/developer/workspace`, créé (et initialisé en dépôt Git) par le script de démarrage du Job avant le lancement d'OpenCode. Utilisez ce chemin comme racine des serveurs MCP `filesystem`/`git` : une racine inexistante fait échouer le démarrage du serveur MCP.
 
 Au démarrage, Amaraki découvre tous les ConfigMaps du namespace et enregistre les agents. Si aucun n'est trouvé, des agents intégrés par défaut sont chargés.
+
+Pour l'authentification Git/SSH dans les Jobs d'agents (`opencode`, `antigravity-cli`), Amaraki utilise `GITHUB_TOKEN` (HTTPS) par défaut et supporte les clés OpenSSH **Ed25519** (`SSH_PRIVATE_KEY` / `~/.ssh/id_ed25519`) avec vérification `known_hosts` épinglée ; les clés RSA/PEM legacy sont rejetées. Voir [docs/security/ssh-ed25519-support.md](docs/security/ssh-ed25519-support.md).
 
 ---
 

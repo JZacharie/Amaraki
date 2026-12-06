@@ -1503,6 +1503,47 @@ if tok:
 " 2>/dev/null || true
 fi
 
+# Configuration SSH Ed25519 (OpenSSH) si une clé SSH est fournie (env SSH_PRIVATE_KEY ou Secret monté ~/.ssh/id_ed25519)
+if [ -n "${SSH_PRIVATE_KEY:-}" ] || [ -f "$HOME/.ssh/id_ed25519" ]; then
+  mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+  if [ -n "${SSH_PRIVATE_KEY:-}" ]; then
+    python3 -c '
+import os, sys
+raw = os.environ.get("SSH_PRIVATE_KEY", "").strip()
+openssh_hdr = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+if not raw.startswith(openssh_hdr):
+    print("[SSH_INIT] ❌ Clé SSH rejetée : format OpenSSH Ed25519 requis (legacy RSA/PEM non supporté)", file=sys.stderr)
+    sys.exit(1)
+key_path = os.path.expanduser("~/.ssh/id_ed25519")
+with open(key_path, "w", encoding="utf-8") as f:
+    f.write(raw + "\n")
+os.chmod(key_path, 0o600)
+' || true
+  fi
+  if [ -f "$HOME/.ssh/id_ed25519" ]; then
+    chmod 600 "$HOME/.ssh/id_ed25519"
+    if head -n 1 "$HOME/.ssh/id_ed25519" | grep -q "OPENSSH PRIVATE KEY"; then
+      if command -v ssh-keygen >/dev/null 2>&1; then
+        SSH_FP=$(ssh-keygen -l -f "$HOME/.ssh/id_ed25519" 2>/dev/null || true)
+        echo "[SSH_INIT] 🔑 Clé SSH OpenSSH configurée : ${SSH_FP:-id_ed25519}"
+      fi
+      KNOWN_HOSTS_FILE="$HOME/.ssh/known_hosts"
+      touch "$KNOWN_HOSTS_FILE" && chmod 644 "$KNOWN_HOSTS_FILE"
+      if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
+        printf "%s\n" "$SSH_KNOWN_HOSTS" >> "$KNOWN_HOSTS_FILE"
+      fi
+      GITHUB_ED25519_HOST="github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+      if ! grep -qF "github.com ssh-ed25519" "$KNOWN_HOSTS_FILE" 2>/dev/null; then
+        printf "%s\n" "$GITHUB_ED25519_HOST" >> "$KNOWN_HOSTS_FILE"
+      fi
+      export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS_FILE"
+      git config --global core.sshCommand "$GIT_SSH_COMMAND" >/dev/null 2>&1 || true
+    else
+      echo "[SSH_INIT] ⚠️ Clé $HOME/.ssh/id_ed25519 non conforme au format OpenSSH (OPENSSH PRIVATE KEY attendu)" >&2
+    fi
+  fi
+fi
+
 # Gestion des dépôts Git (Mémoire, Skills, Configuration MCP, Playbooks, Projets jo3/helmscharts)
 if [ -n "$AGENT_GIT_REPOS" ]; then
   TS_GIT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -5384,5 +5425,138 @@ Mission terminée avec succès.
             None,
         );
         assert!(!msg_no_tokens.contains("📊 Tokens"));
+    }
+
+    #[test]
+    fn test_bootstrap_script_configures_ssh_ed25519_and_known_hosts() {
+        let script = build_agent_bootstrap_script();
+        assert!(
+            script.contains("id_ed25519"),
+            "bootstrap script must configure id_ed25519"
+        );
+        assert!(
+            script.contains("OPENSSH PRIVATE KEY"),
+            "bootstrap script must validate OpenSSH private key header"
+        );
+        assert!(
+            script.contains("github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"),
+            "bootstrap script must pin GitHub ssh-ed25519 host key in known_hosts"
+        );
+        assert!(
+            script.contains("StrictHostKeyChecking=yes") && script.contains("IdentitiesOnly=yes"),
+            "bootstrap script must enforce StrictHostKeyChecking=yes and IdentitiesOnly=yes"
+        );
+        assert!(
+            !script.contains("id_rsa"),
+            "bootstrap script must not reference legacy id_rsa"
+        );
+    }
+
+    #[test]
+    fn test_ssh_ed25519_keygen_validation_and_legacy_rsa_rejection() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        // Skip gracefully only if ssh-keygen is not installed in the test container
+        if Command::new("ssh-keygen").arg("-?").output().is_err() {
+            return;
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("amaraki-ssh-ed25519-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".ssh")).unwrap();
+
+        let key_path = tmp.join(".ssh/id_ed25519");
+        let gen = Command::new("ssh-keygen")
+            .args([
+                "-t",
+                "ed25519",
+                "-a",
+                "16",
+                "-N",
+                "",
+                "-C",
+                "amaraki-test@jo3",
+                "-f",
+            ])
+            .arg(&key_path)
+            .output()
+            .expect("ssh-keygen should execute");
+        assert!(
+            gen.status.success(),
+            "ssh-keygen ed25519 failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+
+        let priv_content = std::fs::read_to_string(&key_path).unwrap();
+        let expected_hdr = format!("-----BEGIN {}-----", "OPENSSH PRIVATE KEY");
+        assert!(
+            priv_content.starts_with(&expected_hdr),
+            "generated key must use OpenSSH private key format"
+        );
+
+        let pub_path = tmp.join(".ssh/id_ed25519.pub");
+        let fp = Command::new("ssh-keygen")
+            .args(["-l", "-f"])
+            .arg(&pub_path)
+            .output()
+            .expect("ssh-keygen -l should execute");
+        assert!(fp.status.success());
+        let fp_stdout = String::from_utf8_lossy(&fp.stdout);
+        assert!(
+            fp_stdout.contains("(ED25519)") && fp_stdout.contains("SHA256:"),
+            "fingerprint must report ED25519 SHA256, got: {fp_stdout}"
+        );
+
+        // Extract the SSH setup block from build_agent_bootstrap_script() and run it with HOME=tmp
+        let script = build_agent_bootstrap_script();
+        let start = script
+            .find("# Configuration SSH Ed25519")
+            .expect("SSH config block must exist");
+        let end = script[start..]
+            .find("# Gestion des dépôts Git")
+            .expect("Git repos block must follow SSH config block");
+        let ssh_block = &script[start..start + end];
+
+        // 1) Legacy RSA PEM key via SSH_PRIVATE_KEY must be rejected (file not overwritten)
+        let rsa_fake_hdr = format!("-----BEGIN {}-----", "RSA PRIVATE KEY");
+        std::fs::remove_file(&key_path).unwrap();
+        let rej = Command::new("bash")
+            .arg("-c")
+            .arg(ssh_block)
+            .env("HOME", &tmp)
+            .env("SSH_PRIVATE_KEY", format!("{rsa_fake_hdr}\nMIIE..."))
+            .output()
+            .expect("bash should run");
+        assert!(
+            String::from_utf8_lossy(&rej.stderr).contains("legacy RSA/PEM"),
+            "legacy RSA key must be rejected on stderr"
+        );
+        assert!(
+            !key_path.exists(),
+            "rejected RSA key must not be written to id_ed25519"
+        );
+
+        // 2) Valid OpenSSH Ed25519 key via SSH_PRIVATE_KEY must be written with 0600 and known_hosts
+        let ok = Command::new("bash")
+            .arg("-c")
+            .arg(ssh_block)
+            .env("HOME", &tmp)
+            .env("SSH_PRIVATE_KEY", &priv_content)
+            .output()
+            .expect("bash should run");
+        assert!(ok.status.success());
+        let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+        assert!(
+            ok_stdout.contains("(ED25519)"),
+            "bootstrap must log ED25519 fingerprint, got: {ok_stdout}"
+        );
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "id_ed25519 permissions must be 0600");
+        let known_hosts = std::fs::read_to_string(tmp.join(".ssh/known_hosts")).unwrap();
+        assert!(known_hosts.contains("github.com ssh-ed25519 "));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
