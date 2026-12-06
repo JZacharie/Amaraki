@@ -2975,6 +2975,36 @@ pub fn build_pod_memory_metrics(
     })
 }
 
+/// Arrête immédiatement un Job agent Kubernetes (suppression en arrière-plan du Job,
+/// de ses Pods et de sa ConfigMap de contexte associée).
+pub async fn stop_agent_job(client: &kube::Client, ns: &str, job_id: &str) -> Result<bool, String> {
+    let jobs_api: Api<Job> = Api::namespaced(client.clone(), ns);
+    let dp = kube::api::DeleteParams {
+        propagation_policy: Some(kube::api::PropagationPolicy::Background),
+        grace_period_seconds: Some(2),
+        ..Default::default()
+    };
+
+    let deleted = match jobs_api.delete(job_id, &dp).await {
+        Ok(_) => true,
+        Err(kube::Error::Api(ae)) if ae.code == 404 => false,
+        Err(e) => {
+            return Err(format!(
+                "Impossible de supprimer le Job '{}': {}",
+                job_id, e
+            ));
+        }
+    };
+
+    let cm_api: Api<k8s_openapi::api::core::v1::ConfigMap> = Api::namespaced(client.clone(), ns);
+    let cm_name = format!("agent-ctx-{}", job_id);
+    let _ = cm_api
+        .delete(&cm_name, &kube::api::DeleteParams::default())
+        .await;
+
+    Ok(deleted)
+}
+
 /// Masque les tokens, clés API et credentials dans les logs retournés par `/api/jobs/:id/logs`.
 pub fn redact_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
