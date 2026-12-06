@@ -1786,7 +1786,10 @@ from datetime import datetime, timezone
 
 sec_start = int(os.environ.get('SEC_START', '0') or '0')
 stop_file = os.environ.get('WATCHER_STOP', '/tmp/agy_watcher_stop')
-brain_dir = os.path.expanduser('~/.gemini/antigravity/brain')
+brain_dirs = [
+    os.path.expanduser('~/.gemini/antigravity-cli/brain'),
+    os.path.expanduser('~/.gemini/antigravity/brain'),
+]
 offsets = {}
 running = True
 
@@ -1798,41 +1801,47 @@ signal.signal(signal.SIGTERM, handle_stop)
 signal.signal(signal.SIGINT, handle_stop)
 
 def poll_once():
-    pattern = os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript.jsonl')
-    for fp in sorted(glob.glob(pattern)):
-        try:
-            if sec_start and os.path.getmtime(fp) < sec_start - 5:
+    seen_fps = set()
+    for brain_dir in brain_dirs:
+        pattern = os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript.jsonl')
+        for fp in sorted(glob.glob(pattern)):
+            real_fp = os.path.realpath(fp)
+            if real_fp in seen_fps:
                 continue
-            pos = offsets.get(fp, 0)
-            size = os.path.getsize(fp)
-            if size <= pos:
-                continue
-            with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
-                f.seek(pos)
-                chunk = f.read()
-                offsets[fp] = f.tell()
-            for line in chunk.splitlines():
-                line = line.strip()
-                if not line:
+            seen_fps.add(real_fp)
+            try:
+                if sec_start and os.path.getmtime(fp) < sec_start - 5:
                     continue
-                try:
-                    ev = json.loads(line)
-                except Exception:
+                pos = offsets.get(fp, 0)
+                size = os.path.getsize(fp)
+                if size <= pos:
                     continue
-                ts = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-                ev_type = ev.get('type', '')
-                step = ev.get('step_index', '?')
-                if ev_type == 'PLANNER_RESPONSE':
-                    tools = [tc.get('name', '?') for tc in (ev.get('tool_calls') or []) if isinstance(tc, dict)]
-                    tools_str = ','.join(tools) if tools else 'final-response'
-                    i = int(ev.get('input_tokens') or 0)
-                    c = int(ev.get('cache_read_tokens') or 0)
-                    o = int(ev.get('output_tokens') or 0)
-                    print(f'[{ts}] [AGY_STEP] step={step} | tools={tools_str} | in={i} cache={c} out={o}', flush=True)
-                elif ev.get('error'):
-                    print(f'[{ts}] [AGY_ERR] step={step} | {ev.get(\"error\")}', flush=True)
-        except Exception:
-            pass
+                with open(fp, 'r', encoding='utf-8', errors='ignore') as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                    offsets[fp] = f.tell()
+                for line in chunk.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    ts = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    ev_type = ev.get('type', '')
+                    step = ev.get('step_index', '?')
+                    if ev_type == 'PLANNER_RESPONSE':
+                        tools = [tc.get('name', '?') for tc in (ev.get('tool_calls') or []) if isinstance(tc, dict)]
+                        tools_str = ','.join(tools) if tools else 'final-response'
+                        i = int(ev.get('input_tokens') or 0)
+                        c = int(ev.get('cache_read_tokens') or 0)
+                        o = int(ev.get('output_tokens') or 0)
+                        print(f'[{ts}] [AGY_STEP] step={step} | tools={tools_str} | in={i} cache={c} out={o}', flush=True)
+                    elif ev.get('error'):
+                        print(f'[{ts}] [AGY_ERR] step={step} | {ev.get(\"error\")}', flush=True)
+            except Exception:
+                pass
 
 while running and not os.path.exists(stop_file):
     poll_once()
@@ -1972,18 +1981,24 @@ import glob, json, os
 
 sec_start = int(os.environ.get('SEC_START', '0') or '0')
 ts_end = os.environ.get('TS_END', '')
-brain_dir = os.path.expanduser('~/.gemini/antigravity/brain')
-patterns = [
-    os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript.jsonl'),
-    os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript_full.jsonl'),
+brain_dirs = [
+    os.path.expanduser('~/.gemini/antigravity-cli/brain'),
+    os.path.expanduser('~/.gemini/antigravity/brain'),
 ]
 files = []
-for pat in patterns[:1]:
-    files.extend(glob.glob(pat))
+seen_fps = set()
+for brain_dir in brain_dirs:
+    pat = os.path.join(brain_dir, '*', '.system_generated', 'logs', 'transcript.jsonl')
+    for fp in sorted(glob.glob(pat)):
+        real_fp = os.path.realpath(fp)
+        if real_fp not in seen_fps:
+            seen_fps.add(real_fp)
+            files.append(fp)
 
 input_tok = 0
 cache_tok = 0
 output_tok = 0
+thinking_tok = 0
 llm_calls = 0
 models = set()
 
@@ -2000,14 +2015,16 @@ for fp in files:
                     ev = json.loads(line)
                 except Exception:
                     continue
-                if ev.get('type') == 'PLANNER_RESPONSE' or ('input_tokens' in ev or 'output_tokens' in ev):
+                if ev.get('type') == 'PLANNER_RESPONSE' or ('input_tokens' in ev or 'output_tokens' in ev or 'thinking_tokens' in ev):
                     i = int(ev.get('input_tokens') or 0)
                     c = int(ev.get('cache_read_tokens') or 0)
                     o = int(ev.get('output_tokens') or 0)
-                    if i or c or o:
+                    t = int(ev.get('thinking_tokens') or 0)
+                    if i or c or o or t:
                         input_tok += i
                         cache_tok += c
                         output_tok += o
+                        thinking_tok += t
                         llm_calls += 1
                     m = ev.get('model')
                     if m:
@@ -2016,9 +2033,10 @@ for fp in files:
         pass
 
 if llm_calls > 0:
-    total_tok = input_tok + cache_tok + output_tok
+    effective_output = output_tok + thinking_tok
+    total_tok = input_tok + cache_tok + effective_output
     model_str = ','.join(sorted(models)) if models else os.environ.get('AGENT_MODEL', 'unknown')
-    print(f'[{ts_end}] [TOKEN_USAGE] 📊 input_tokens={input_tok} | cache_read_tokens={cache_tok} | output_tokens={output_tok} | total_tokens={total_tok} | llm_calls={llm_calls} | model=\"{model_str}\"')
+    print(f'[{ts_end}] [TOKEN_USAGE] 📊 input_tokens={input_tok} | cache_read_tokens={cache_tok} | output_tokens={effective_output} | total_tokens={total_tok} | llm_calls={llm_calls} | model=\"{model_str}\"')
 else:
     print(f'[{ts_end}] [TOKEN_USAGE] 📊 input_tokens=0 | cache_read_tokens=0 | output_tokens=0 | total_tokens=0 | llm_calls=0 (aucun transcript local trouvé)')
 " 2>/dev/null || true
@@ -2211,6 +2229,7 @@ pub async fn sync_jobs(
                     let raw_logs = get_job_pod_logs(client, ns, &name)
                         .await
                         .unwrap_or_default();
+                    let parsed_tokens = parse_token_usage_from_logs(&raw_logs);
                     let analysis = analyze_agent_mission_result(&raw_logs, k8s_succeeded);
                     let report_output = if analysis.formatted_output.trim().is_empty() {
                         "Exécution terminée (logs indisponibles).".to_string()
@@ -2264,7 +2283,7 @@ pub async fn sync_jobs(
                             unit_id: None,
                             phase: Some("operations".to_string()),
                             prompt_hash,
-                            token_usage: None,
+                            token_usage: parsed_tokens.map(|p| p.summary),
                         })
                         .await;
                     metrics
@@ -2659,6 +2678,133 @@ fn is_technical_noise_line(line: &str) -> bool {
         || trimmed.starts_with("✅ Succès du push")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTokenUsage {
+    pub summary: crate::openobserve::TokenUsageSummary,
+    pub llm_calls: u64,
+    pub model: Option<String>,
+}
+
+fn parse_u64_kv(segment: &str, key: &str) -> Option<u64> {
+    let prefix = format!("{}=", key);
+    let idx = segment.find(&prefix)?;
+    let rest = &segment[idx + prefix.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn parse_quoted_kv(segment: &str, key: &str) -> Option<String> {
+    let prefix = format!("{}=\"", key);
+    let idx = segment.find(&prefix)?;
+    let rest = &segment[idx + prefix.len()..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    if val.is_empty() || val.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// Parse la dernière ligne `[TOKEN_USAGE]` valide (avec `llm_calls > 0` ou `total_tokens > 0`)
+/// depuis les logs bruts d'un pod agent.
+pub fn parse_token_usage_from_logs(raw_logs: &str) -> Option<ParsedTokenUsage> {
+    let mut last_valid: Option<ParsedTokenUsage> = None;
+    for line in raw_logs.lines() {
+        let Some(pos) = line.find("[TOKEN_USAGE]") else {
+            continue;
+        };
+        let segment = &line[pos + "[TOKEN_USAGE]".len()..];
+        let input_tokens = parse_u64_kv(segment, "input_tokens").unwrap_or(0);
+        let cache_read_tokens = parse_u64_kv(segment, "cache_read_tokens").unwrap_or(0);
+        let output_tokens = parse_u64_kv(segment, "output_tokens").unwrap_or(0);
+        let total_tokens = parse_u64_kv(segment, "total_tokens")
+            .unwrap_or(input_tokens + cache_read_tokens + output_tokens);
+        let llm_calls = parse_u64_kv(segment, "llm_calls").unwrap_or(0);
+
+        if llm_calls == 0 && total_tokens == 0 {
+            continue;
+        }
+
+        let model = parse_quoted_kv(segment, "model");
+        last_valid = Some(ParsedTokenUsage {
+            summary: crate::openobserve::TokenUsageSummary {
+                available: true,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+                source: "transcript".to_string(),
+            },
+            llm_calls,
+            model,
+        });
+    }
+    last_valid
+}
+
+/// Résout la consommation de tokens d'un job : parsing `[TOKEN_USAGE]` en priorité,
+/// puis fallback vers OpenObserve (`fetch_job_token_usage`) si absent ou `llm_calls=0`.
+pub async fn resolve_job_token_usage(
+    raw_logs: &str,
+    job_id: &str,
+    pod_name: Option<&str>,
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> (crate::openobserve::TokenUsageSummary, Option<String>) {
+    if let Some(parsed) = parse_token_usage_from_logs(raw_logs) {
+        return (parsed.summary, parsed.model);
+    }
+    let summary =
+        crate::openobserve::fetch_job_token_usage(None, None, job_id, pod_name, started_at).await;
+    (summary, None)
+}
+
+pub fn format_token_usage_line(
+    usage: &crate::openobserve::TokenUsageSummary,
+    model: Option<&str>,
+) -> Option<String> {
+    if !usage.available {
+        return None;
+    }
+    if usage.total_tokens == 0 && usage.input_tokens == 0 && usage.output_tokens == 0 {
+        return None;
+    }
+    let base = format!(
+        "📊 Tokens : {} (in: {} • out: {} • cache: {})",
+        usage.total_tokens, usage.input_tokens, usage.output_tokens, usage.cache_read_tokens
+    );
+    match model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+    {
+        Some(m) => Some(format!("{} • Modèle : {}", base, m)),
+        None => Some(base),
+    }
+}
+
+pub fn format_slack_mission_report(
+    icon: &str,
+    agent_name: &str,
+    job_id: &str,
+    summary_note: &str,
+    formatted_output: &str,
+    token_usage: Option<&crate::openobserve::TokenUsageSummary>,
+    model: Option<&str>,
+) -> String {
+    let token_line = token_usage
+        .and_then(|u| format_token_usage_line(u, model))
+        .map(|line| format!("\n{}", line))
+        .unwrap_or_default();
+    format!(
+        "{} *Chef Amaraki* : Compte-rendu de mission pour *{}* (Job: `{}`)\n*Statut* : {}{}\n\n```\n{}\n```",
+        icon, agent_name, job_id, summary_note, token_line, formatted_output
+    )
+}
+
 pub fn format_agent_output(raw_logs: &str) -> String {
     // Si les logs contiennent les délimiteurs [AGENT_EXEC] ... [AGENT_COMPLETED]
     let mut extracted = String::new();
@@ -2679,7 +2825,7 @@ pub fn format_agent_output(raw_logs: &str) -> String {
     }
 
     let clean = extracted.trim();
-    if !clean.is_empty() {
+    let mut result = if !clean.is_empty() {
         if clean.chars().count() > 3000 {
             let truncated: String = clean.chars().take(2950).collect();
             format!("{}...\n_[Sortie tronquée à 3000 caractères]_", truncated)
@@ -2696,7 +2842,21 @@ pub fn format_agent_output(raw_logs: &str) -> String {
             .collect();
         let tail_rev: Vec<&str> = tail.into_iter().rev().collect();
         tail_rev.join("\n")
+    };
+
+    if let Some(parsed) = parse_token_usage_from_logs(raw_logs) {
+        if let Some(token_line) = format_token_usage_line(&parsed.summary, parsed.model.as_deref())
+        {
+            if result.is_empty() {
+                result = token_line;
+            } else {
+                result.push_str("\n\n");
+                result.push_str(&token_line);
+            }
+        }
     }
+
+    result
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -3202,7 +3362,7 @@ pub fn spawn_job_report_watcher(
             attempts += 1;
 
             if let Ok(job) = jobs_api.get(&job_id).await {
-                if let Some(status) = job.status {
+                if let Some(ref status) = job.status {
                     let succeeded = status.succeeded.unwrap_or(0);
                     let failed = status.failed.unwrap_or(0);
 
@@ -3210,9 +3370,18 @@ pub fn spawn_job_report_watcher(
                         let raw_logs = get_job_pod_logs(&client, &ns, &job_id)
                             .await
                             .unwrap_or_default();
+                        let started_at = status
+                            .start_time
+                            .as_ref()
+                            .map(|t| t.0)
+                            .unwrap_or_else(chrono::Utc::now);
+                        let (token_usage, parsed_model) =
+                            resolve_job_token_usage(&raw_logs, &job_id, None, started_at).await;
+                        let effective_model =
+                            parsed_model.or_else(|| Some(extract_job_metadata(&job).model));
                         let analysis = analyze_agent_mission_result(&raw_logs, succeeded > 0);
                         let duration = if let (Some(start), Some(complete)) =
-                            (status.start_time, status.completion_time)
+                            (status.start_time.as_ref(), status.completion_time.as_ref())
                         {
                             let diff = complete.0.signed_duration_since(start.0);
                             Some((diff.num_milliseconds().max(0) as f64) / 1000.0)
@@ -3220,6 +3389,11 @@ pub fn spawn_job_report_watcher(
                             None
                         };
 
+                        if token_usage.available {
+                            metrics
+                                .set_execution_token_usage(&job_id, token_usage.clone())
+                                .await;
+                        }
                         metrics
                             .record_agent_completion(&job_id, analysis.is_real_success, duration)
                             .await;
@@ -3258,13 +3432,14 @@ pub fn spawn_job_report_watcher(
                             "⚠️"
                         };
 
-                        let final_msg = format!(
-                            "{} *Chef Amaraki* : Compte-rendu de mission pour *{}* (Job: `{}`)\n*Statut* : {}\n\n```\n{}\n```",
+                        let final_msg = format_slack_mission_report(
                             icon,
-                            agent_name,
-                            job_id,
-                            analysis.summary_note,
-                            analysis.formatted_output
+                            &agent_name,
+                            &job_id,
+                            &analysis.summary_note,
+                            &analysis.formatted_output,
+                            Some(&token_usage),
+                            effective_model.as_deref(),
                         );
 
                         notifier
@@ -4658,5 +4833,91 @@ Erreur réseau lors de l'appel MCP.\n\
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_token_usage_from_logs_valid_and_zero() {
+        let no_transcript = "[2026-12-06T09:00:00Z] [TOKEN_USAGE] 📊 input_tokens=0 | cache_read_tokens=0 | output_tokens=0 | total_tokens=0 | llm_calls=0 (aucun transcript local trouvé)\n";
+        assert!(parse_token_usage_from_logs(no_transcript).is_none());
+
+        let valid_logs = "\
+[2026-12-06T09:00:00Z] [TOKEN_USAGE] 📊 input_tokens=0 | cache_read_tokens=0 | output_tokens=0 | total_tokens=0 | llm_calls=0 (aucun transcript local trouvé)
+[2026-12-06T09:05:00Z] [TOKEN_USAGE] 📊 input_tokens=1234 | cache_read_tokens=500 | output_tokens=200 | total_tokens=1934 | llm_calls=3 | model=\"gemini-4-hydrogen-medium\"
+";
+        let parsed =
+            parse_token_usage_from_logs(valid_logs).expect("should parse valid token usage");
+        assert!(parsed.summary.available);
+        assert_eq!(parsed.summary.input_tokens, 1234);
+        assert_eq!(parsed.summary.cache_read_tokens, 500);
+        assert_eq!(parsed.summary.output_tokens, 200);
+        assert_eq!(parsed.summary.total_tokens, 1934);
+        assert_eq!(parsed.summary.source, "transcript");
+        assert_eq!(parsed.llm_calls, 3);
+        assert_eq!(parsed.model.as_deref(), Some("gemini-4-hydrogen-medium"));
+    }
+
+    #[test]
+    fn test_bootstrap_script_scans_antigravity_cli_brain_and_fallback() {
+        let script = build_agent_bootstrap_script();
+        assert!(
+            script.contains("~/.gemini/antigravity-cli/brain"),
+            "bootstrap script must scan antigravity-cli brain directory"
+        );
+        assert!(
+            script.contains("~/.gemini/antigravity/brain"),
+            "bootstrap script must keep ~/.gemini/antigravity/brain as fallback"
+        );
+        assert!(
+            script.contains("thinking_tokens"),
+            "bootstrap script must aggregate thinking_tokens when present"
+        );
+    }
+
+    #[test]
+    fn test_format_agent_output_includes_token_usage_summary() {
+        let logs = "\
+[2026-12-06T09:00:00Z] [AGENT_EXEC] Démarrage
+Mission terminée avec succès.
+[2026-12-06T09:05:00Z] [TOKEN_USAGE] 📊 input_tokens=1234 | cache_read_tokens=500 | output_tokens=200 | total_tokens=1934 | llm_calls=3 | model=\"gemini-4-hydrogen-medium\"
+[2026-12-06T09:05:01Z] [AGENT_COMPLETED] Fin
+";
+        let out = format_agent_output(logs);
+        assert!(out.contains("Mission terminée avec succès."));
+        assert!(!out.contains("[TOKEN_USAGE]"));
+        assert!(out.contains("📊 Tokens : 1934 (in: 1234 • out: 200 • cache: 500) • Modèle : gemini-4-hydrogen-medium"));
+    }
+
+    #[test]
+    fn test_format_slack_mission_report_includes_token_usage() {
+        let usage = crate::openobserve::TokenUsageSummary {
+            available: true,
+            input_tokens: 1000,
+            output_tokens: 250,
+            cache_read_tokens: 400,
+            total_tokens: 1650,
+            source: "transcript".to_string(),
+        };
+        let msg = format_slack_mission_report(
+            "🏁",
+            "antigravity-dev",
+            "job-59",
+            "Mission accomplie avec succès",
+            "PR ouverte.",
+            Some(&usage),
+            Some("gemini-4-hydrogen-medium"),
+        );
+        assert!(msg.contains("📊 Tokens : 1650 (in: 1000 • out: 250 • cache: 400) • Modèle : gemini-4-hydrogen-medium"));
+
+        let unavailable = crate::openobserve::TokenUsageSummary::unavailable();
+        let msg_no_tokens = format_slack_mission_report(
+            "🏁",
+            "antigravity-dev",
+            "job-59",
+            "Mission accomplie avec succès",
+            "PR ouverte.",
+            Some(&unavailable),
+            None,
+        );
+        assert!(!msg_no_tokens.contains("📊 Tokens"));
     }
 }
