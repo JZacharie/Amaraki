@@ -500,6 +500,101 @@ pub async fn job_logs_handler(
         .into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub struct StopJobPayload {
+    pub reason: Option<String>,
+}
+
+/// Arrête manuellement un Job Amaraki en cours (ex: surconsommation de tokens ou agent bloqué).
+pub async fn stop_job_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    payload: Option<Json<StopJobPayload>>,
+) -> Response {
+    if !is_reports_authorized(&state.auth, &headers).await {
+        return unauthorized_response();
+    }
+
+    if !is_valid_job_id(&job_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Identifiant de job invalide",
+                "job_id": job_id
+            })),
+        )
+            .into_response();
+    }
+
+    let reason = payload
+        .and_then(|Json(p)| p.reason)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "Arrêt manuel demandé : consommation excessive ou agent bloqué".to_string()
+        });
+
+    let exec = state.metrics.get_execution(&job_id).await;
+
+    if let Some(ref client) = state.k8s_client {
+        match crate::k8s::stop_agent_job(client, &state.namespace, &job_id).await {
+            Ok(deleted) => {
+                state
+                    .metrics
+                    .record_agent_completion(&job_id, false, None)
+                    .await;
+                if let Some(ref ex) = exec {
+                    if !ex.channel.is_empty() {
+                        let msg = format!(
+                            "🛑 *Agent arrêté manuellement* (`{}` / `{}`) : {}",
+                            ex.agent_name, job_id, reason
+                        );
+                        state
+                            .slack_notifier
+                            .post_message(&ex.channel, &msg, None)
+                            .await;
+                    }
+                }
+                if !deleted && exec.is_none() {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "error": "Job introuvable ou déjà terminé",
+                            "job_id": job_id
+                        })),
+                    )
+                        .into_response();
+                }
+                Json(serde_json::json!({
+                    "status": "stopped",
+                    "job_id": job_id,
+                    "deleted": deleted,
+                    "reason": reason
+                }))
+                .into_response()
+            }
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": err,
+                    "job_id": job_id
+                })),
+            )
+                .into_response(),
+        }
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Client Kubernetes indisponible",
+                "job_id": job_id
+            })),
+        )
+            .into_response()
+    }
+}
+
 // Antigravity accounts quota & token usage API (cluster-local or authenticated externally)
 pub async fn antigravity_quota_handler(
     State(state): State<Arc<WebState>>,
