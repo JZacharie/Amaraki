@@ -59,6 +59,7 @@ pub struct WebState {
     pub slack_notifier: Arc<SlackNotifier>,
     pub gradium_tts: Arc<crate::tts::GradiumTts>,
     pub quota_client: Arc<crate::quota::AntigravityQuotaClient>,
+    pub memories_cache: Arc<crate::memories::MemoriesCache>,
 }
 
 #[derive(Deserialize)]
@@ -708,11 +709,61 @@ pub async fn skills_catalog_handler(Query(params): Query<SkillsCatalogQuery>) ->
 }
 
 fn is_valid_agent_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    crate::memories::is_valid_agent_name(name)
+}
+
+#[derive(Deserialize)]
+pub struct MemoriesQuery {
+    pub refresh: Option<bool>,
+}
+
+// List all Section 9 agents with Wiki (amaraki-agent-memory) & Mnemosyne memory summaries
+pub async fn agents_memories_handler(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<MemoriesQuery>,
+) -> impl IntoResponse {
+    let summary = state.metrics.get_dashboard_summary(&state.namespace).await;
+    let known_agents: Vec<String> = summary.agents.into_iter().map(|a| a.name).collect();
+    let cfg = crate::memories::MemoriesSourceConfig::from_env();
+    let res = crate::memories::list_agents_memories(
+        &known_agents,
+        &state.memories_cache,
+        &cfg,
+        params.refresh.unwrap_or(false),
+    )
+    .await;
+    Json(res)
+}
+
+// Detailed Wiki + Mnemosyne + optimization diagnostic for a single agent
+pub async fn agent_memory_detail_handler(
+    State(state): State<Arc<WebState>>,
+    Path(agent_name): Path<String>,
+    Query(params): Query<MemoriesQuery>,
+) -> Response {
+    if !is_valid_agent_name(&agent_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nom d'agent invalide" })),
+        )
+            .into_response();
+    }
+    let cfg = crate::memories::MemoriesSourceConfig::from_env();
+    match crate::memories::get_agent_memory_detail(
+        &agent_name,
+        &state.memories_cache,
+        &cfg,
+        params.refresh.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 // Preview GitOps diff on JZacharie/jo3 (values/ai/amaraki/values.yaml)
@@ -2149,6 +2200,96 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     .diff-del { color: #fb7185; display: block; }
     .diff-hdr { color: #38bdf8; display: block; font-weight: 700; }
     .diff-ctx { color: #94a3b8; display: block; }
+
+    /* Agent Memories Portal (Issue #55) */
+    .mem-health-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      letter-spacing: 0.03em;
+    }
+    .mem-health-OK { background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .mem-health-BLOATED { background: rgba(244, 63, 94, 0.16); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.4); }
+    .mem-health-MINIMAL { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .mem-health-EMPTY { background: rgba(148, 163, 184, 0.14); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.3); }
+    .mem-subtabs {
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      padding-bottom: 0.6rem;
+      flex-wrap: wrap;
+    }
+    .mem-subtab {
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: var(--text-muted);
+      padding: 0.4rem 0.85rem;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mem-subtab.active {
+      background: rgba(0, 242, 254, 0.15);
+      border-color: var(--accent-cyan);
+      color: var(--accent-cyan);
+    }
+    .mem-subview { display: none; }
+    .mem-subview.active { display: block; }
+    .mem-md-view {
+      background: #030712;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 1rem 1.15rem;
+      font-size: 0.84rem;
+      line-height: 1.6;
+      color: #e2e8f0;
+      max-height: 62vh;
+      overflow-y: auto;
+    }
+    .mem-md-view h1 { font-size: 1.15rem; color: var(--accent-cyan); margin: 0.4rem 0 0.7rem; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 0.35rem; }
+    .mem-md-view h2 { font-size: 0.98rem; color: #38bdf8; margin: 1.1rem 0 0.45rem; }
+    .mem-md-view h3 { font-size: 0.88rem; color: #c4b5fd; margin: 0.8rem 0 0.35rem; }
+    .mem-md-view ul { margin: 0.35rem 0 0.65rem 1.25rem; }
+    .mem-md-view li { margin-bottom: 0.25rem; }
+    .mem-md-view pre {
+      background: #0b1120;
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 6px;
+      padding: 0.7rem;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      margin: 0.5rem 0;
+    }
+    .mem-md-view code {
+      font-family: var(--font-mono);
+      background: rgba(56, 189, 248, 0.1);
+      color: #7dd3fc;
+      padding: 0.1rem 0.32rem;
+      border-radius: 4px;
+      font-size: 0.78rem;
+    }
+    .mem-md-view pre code { background: transparent; padding: 0; color: #cbd5e1; }
+    .mem-gauge-track {
+      width: 100%;
+      height: 10px;
+      background: rgba(255,255,255,0.08);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 0.45rem 0;
+    }
+    .mem-gauge-bar {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.3s ease;
+    }
   </style>
 </head>
 <body>
@@ -2183,6 +2324,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       <button class="main-nav-tab active" data-view="view-overview">📊 Vue d'ensemble & Observabilité</button>
       <button class="main-nav-tab" data-view="view-executions">📜 Historique des Exécutions <span class="mono" style="font-size:0.75rem; color:var(--text-muted); margin-left:0.35rem;" id="jobsCount">0 jobs</span></button>
       <button class="main-nav-tab" data-view="view-capabilities">🧬 Capacités & Config Agents (Gits, Skills, Mémoires)</button>
+      <button class="main-nav-tab" data-view="view-memories">🧠 Mémoires Agents</button>
     </div>
 
     <div id="view-overview" class="view-section active">
@@ -2466,6 +2608,137 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         </div>
       </div>
     </div><!-- /view-capabilities -->
+
+    <!-- View 4: Agent Memories (Wiki amaraki-agent-memory & Mnemosyne) + Optimization Diagnostic -->
+    <div id="view-memories" class="view-section">
+      <!-- Global Synthesis Bar -->
+      <div class="kpi-grid" style="margin-bottom:1.25rem;">
+        <div class="kpi-card">
+          <div class="kpi-title"><span>Mémoires Wiki</span><span>📖</span></div>
+          <div class="kpi-value" id="memKpiWikiCount">0 / 0</div>
+          <div class="kpi-sub" id="memKpiGithubStatus">GitHub : --</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title"><span>Volume Total</span><span>📦</span></div>
+          <div class="kpi-value" id="memKpiTotalSize">0 Ko</div>
+          <div class="kpi-sub" id="memKpiTotalTokens">~0 tokens estimés</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title"><span>À Optimiser</span><span>⚡</span></div>
+          <div class="kpi-value" id="memKpiOptimizeCount">0</div>
+          <div class="kpi-sub" id="memKpiHealthBreakdown">0 OK · 0 lourdes · 0 vides</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title"><span>Mnemosyne RAG</span><span>🗄️</span></div>
+          <div class="kpi-value" id="memKpiMnemosyneStatus">--</div>
+          <div class="kpi-sub" id="memKpiMnemosyneSub">Acteurs, décisions & chunks</div>
+        </div>
+      </div>
+
+      <div class="cap-layout">
+        <!-- Left Sidebar: Agents & Health Filter -->
+        <div class="panel">
+          <div class="panel-header">
+            <div class="panel-title"><span>🧠 Agents Section 9</span></div>
+            <button id="btnReloadMemories" class="btn-action" style="padding:0.25rem 0.55rem; font-size:0.75rem;" title="Forcer le rechargement (contourne le cache 60s)">↻</button>
+          </div>
+          <input id="memAgentFilter" class="cap-input" type="text" placeholder="Filtrer un agent..." style="width:100%; margin-bottom:0.55rem;">
+          <select id="memHealthFilter" class="cap-input" style="width:100%; margin-bottom:0.75rem;">
+            <option value="ALL">Tous les statuts santé</option>
+            <option value="OPTIMIZE">À optimiser (BLOATED / MINIMAL / EMPTY)</option>
+            <option value="BLOATED">BLOATED (&gt; 20 Ko / &gt; 250 lignes)</option>
+            <option value="MINIMAL_EMPTY">MINIMAL / EMPTY (&lt; 200 o)</option>
+            <option value="OK">OK</option>
+          </select>
+          <div id="memAgentList" style="max-height:66vh; overflow-y:auto;">
+            <p style="color:var(--text-muted); font-size:0.82rem;">Chargement des mémoires...</p>
+          </div>
+        </div>
+
+        <!-- Right Detail Panel -->
+        <div id="memDetailPanel" class="panel">
+          <div id="memEmptyState" style="text-align:center; padding:3rem 1rem; color:var(--text-muted);">
+            Sélectionnez un agent à gauche pour consulter sa mémoire Wiki, ses entrées Mnemosyne et son diagnostic d'optimisation.
+          </div>
+          <div id="memDetailContent" style="display:none;">
+            <div class="panel-header" style="margin-bottom:0.9rem; gap:1rem; align-items:center; flex-wrap:wrap;">
+              <div style="display:flex; gap:0.9rem; align-items:center;">
+                <img id="memAgentAvatar" src="/logo.png" alt="Avatar agent" style="width:60px; height:60px; border-radius:50%; border:2px solid var(--accent-cyan); object-fit:cover; flex-shrink:0; background:#090d16;">
+                <div>
+                  <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                    <h2 id="memAgentName" style="font-size:1.2rem; color:#fff;">agent-name</h2>
+                    <span id="memHealthBadge" class="mem-health-pill mem-health-OK">OK</span>
+                  </div>
+                  <div id="memHeaderMeta" class="mono" style="font-size:0.76rem; color:var(--text-muted); margin-top:0.25rem;">--</div>
+                </div>
+              </div>
+              <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+                <a id="memGithubLink" href="" target="_blank" rel="noopener noreferrer" class="btn-action" style="font-size:0.78rem;">🔗 Ouvrir sur GitHub</a>
+              </div>
+            </div>
+
+            <div class="mem-subtabs" role="tablist">
+              <button class="mem-subtab active" data-memsub="mem-sub-wiki">📖 Wiki (amaraki-agent-memory)</button>
+              <button class="mem-subtab" data-memsub="mem-sub-mnemosyne">🗄️ Mnemosyne (RAG &amp; Gouvernance)</button>
+              <button class="mem-subtab" data-memsub="mem-sub-diagnostic">⚡ Diagnostic &amp; Optimisation</button>
+            </div>
+
+            <!-- Sub-view 1: Wiki -->
+            <div id="mem-sub-wiki" class="mem-subview active">
+              <div id="memWikiStatusBanner" style="margin-bottom:0.75rem; font-size:0.8rem;"></div>
+              <div id="memWikiFiles" style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-bottom:0.75rem;"></div>
+              <div id="memWikiMarkdown" class="mem-md-view"></div>
+            </div>
+
+            <!-- Sub-view 2: Mnemosyne -->
+            <div id="mem-sub-mnemosyne" class="mem-subview">
+              <div id="memMnemosyneBanner" style="margin-bottom:0.75rem; font-size:0.8rem;"></div>
+              <div id="memMnemosyneActor" style="margin-bottom:1rem;"></div>
+              <div id="memMnemosyneDecisions" style="margin-bottom:1rem;"></div>
+              <div id="memMnemosyneSearch" style="margin-bottom:1rem;"></div>
+              <div id="memMnemosyneAudit"></div>
+            </div>
+
+            <!-- Sub-view 3: Diagnostic & Optimization -->
+            <div id="mem-sub-diagnostic" class="mem-subview">
+              <div style="background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.9rem; margin-bottom:1rem;">
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.82rem;">
+                  <span style="font-weight:700; color:#fff;">📏 Jauge de Contexte (Budget cible : 20 Ko / ~5 000 tokens)</span>
+                  <span id="memGaugeLabel" class="mono" style="color:var(--accent-cyan);">0 / 20 Ko</span>
+                </div>
+                <div class="mem-gauge-track">
+                  <div id="memGaugeBar" class="mem-gauge-bar" style="width:0%; background:var(--emerald);"></div>
+                </div>
+              </div>
+
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:1rem; margin-bottom:1rem;">
+                <div style="background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.9rem;">
+                  <div class="cap-section-title">⚠️ Anomalies Détectées</div>
+                  <div id="memAnomaliesList" style="font-size:0.8rem;"></div>
+                </div>
+                <div style="background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.9rem;">
+                  <div class="cap-section-title">💡 Recommandations Actionnables</div>
+                  <div id="memRecommendationsList" style="font-size:0.8rem;"></div>
+                </div>
+              </div>
+
+              <div style="background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.9rem; margin-bottom:1rem;">
+                <div class="cap-section-title">📊 Répartition par Section (##)</div>
+                <div id="memSectionsBreakdown" style="font-size:0.8rem;"></div>
+              </div>
+
+              <div style="background:rgba(0,242,254,0.04); border:1px solid rgba(0,242,254,0.22); border-radius:8px; padding:0.9rem;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem; gap:0.5rem; flex-wrap:wrap;">
+                  <div style="font-weight:700; font-size:0.86rem; color:var(--accent-cyan);">🤖 Prompt d'optimisation prêt à exécuter</div>
+                  <button id="btnCopyOptPrompt" class="btn-copy">📋 Copier le prompt</button>
+                </div>
+                <pre id="memOptPrompt" class="prompt-box" style="max-height:220px; overflow:auto; white-space:pre-wrap;"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div><!-- /view-memories -->
   </main>
 
   <footer>
@@ -3248,6 +3521,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         if (viewId === 'view-capabilities' && capAgentsData.length === 0) {
           loadCapabilitiesData();
         }
+        if (viewId === 'view-memories' && memAgentsData.length === 0) {
+          loadMemoriesList(false);
+        }
       });
     });
 
@@ -3658,6 +3934,478 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     document.getElementById('btnSearchSkills').addEventListener('click', searchSkillsCatalog);
     document.getElementById('btnPreviewGitOps').addEventListener('click', previewGitOpsChanges);
     document.getElementById('btnSubmitGitOpsPr').addEventListener('click', submitGitOpsPr);
+
+    // =========================================================================
+    // Agent Memories & Optimization Diagnostic Portal (Issue #55)
+    // =========================================================================
+    let memAgentsData = [];
+    let memSelectedAgentName = null;
+
+    document.querySelectorAll('.mem-subtab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const subId = btn.getAttribute('data-memsub');
+        document.querySelectorAll('.mem-subtab').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.mem-subview').forEach(v => v.classList.toggle('active', v.id === subId));
+      });
+    });
+
+    async function loadMemoriesList(forceRefresh) {
+      const listEl = document.getElementById('memAgentList');
+      if (forceRefresh) {
+        listEl.textContent = 'Rechargement en cours...';
+      }
+      try {
+        const qs = forceRefresh ? '?refresh=true' : '';
+        const resp = await fetch('/api/agents/memories' + qs);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        memAgentsData = data.agents || [];
+        renderMemoriesGlobalSummary(data.summary || {});
+        renderMemAgentList();
+        if (memSelectedAgentName) {
+          loadAgentMemoryDetail(memSelectedAgentName, forceRefresh);
+        } else if (memAgentsData.length > 0) {
+          loadAgentMemoryDetail(memAgentsData[0].agent_name, false);
+        }
+      } catch (e) {
+        listEl.textContent = 'Erreur chargement mémoires: ' + e.message;
+      }
+    }
+
+    function renderMemoriesGlobalSummary(summary) {
+      const total = summary.total_agents || 0;
+      const withWiki = summary.agents_with_wiki || 0;
+      const totalBytes = summary.total_bytes || 0;
+      const totalTokens = summary.total_estimated_tokens || 0;
+      const bloated = summary.bloated_count || 0;
+      const minEmpty = summary.minimal_or_empty_count || 0;
+      const ok = summary.ok_count || 0;
+
+      document.getElementById('memKpiWikiCount').textContent = withWiki + ' / ' + total;
+      document.getElementById('memKpiGithubStatus').textContent = summary.github_reachable
+        ? 'GitHub Wiki : Connecté'
+        : ('GitHub Wiki : Indisponible' + (summary.github_error ? ' (' + summary.github_error + ')' : ''));
+      document.getElementById('memKpiTotalSize').textContent = (totalBytes / 1024).toFixed(1) + ' Ko';
+      document.getElementById('memKpiTotalTokens').textContent = '~' + totalTokens.toLocaleString() + ' tokens estimés';
+      document.getElementById('memKpiOptimizeCount').textContent = String(bloated + minEmpty);
+      document.getElementById('memKpiHealthBreakdown').textContent = ok + ' OK · ' + bloated + ' lourdes · ' + minEmpty + ' vides/min';
+      document.getElementById('memKpiMnemosyneStatus').textContent = summary.mnemosyne_reachable ? 'CONNECTÉ' : 'DÉGRADÉ';
+      document.getElementById('memKpiMnemosyneStatus').style.color = summary.mnemosyne_reachable ? 'var(--emerald)' : 'var(--amber)';
+    }
+
+    function renderMemAgentList() {
+      const listEl = document.getElementById('memAgentList');
+      const filter = (document.getElementById('memAgentFilter').value || '').toLowerCase();
+      const healthFilter = document.getElementById('memHealthFilter').value || 'ALL';
+      listEl.replaceChildren();
+
+      const filtered = memAgentsData.filter(a => {
+        if (!a.agent_name.toLowerCase().includes(filter)) return false;
+        const st = (a.wiki && a.wiki.health_status) || 'EMPTY';
+        if (healthFilter === 'OPTIMIZE') return st !== 'OK';
+        if (healthFilter === 'BLOATED') return st === 'BLOATED';
+        if (healthFilter === 'MINIMAL_EMPTY') return st === 'MINIMAL' || st === 'EMPTY';
+        if (healthFilter === 'OK') return st === 'OK';
+        return true;
+      });
+
+      if (filtered.length === 0) {
+        const p = document.createElement('p');
+        p.style.cssText = 'color:var(--text-muted); font-size:0.82rem;';
+        p.textContent = 'Aucun agent correspondant.';
+        listEl.appendChild(p);
+        return;
+      }
+
+      filtered.forEach(item => {
+        const div = document.createElement('div');
+        div.className = 'cap-agent-item' + (memSelectedAgentName === item.agent_name ? ' active' : '');
+        div.style.cssText = 'display:flex; align-items:center; gap:0.65rem;';
+
+        const av = document.createElement('img');
+        av.src = item.avatar_url || getAgentAvatarUrl(item.agent_name);
+        av.alt = item.agent_name;
+        av.style.cssText = 'width:34px; height:34px; border-radius:50%; border:1.5px solid rgba(0,242,254,0.55); object-fit:cover; flex-shrink:0; background:#090d16;';
+
+        const info = document.createElement('div');
+        info.style.cssText = 'min-width:0; flex:1;';
+
+        const topRow = document.createElement('div');
+        topRow.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:0.35rem;';
+
+        const title = document.createElement('span');
+        title.style.cssText = 'font-weight:700; font-size:0.84rem; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;';
+        title.textContent = item.agent_name;
+
+        const st = (item.wiki && item.wiki.health_status) || 'EMPTY';
+        const pill = document.createElement('span');
+        pill.className = 'mem-health-pill mem-health-' + st;
+        pill.textContent = st;
+
+        topRow.appendChild(title);
+        topRow.appendChild(pill);
+
+        const meta = document.createElement('div');
+        meta.style.cssText = 'font-size:0.71rem; color:var(--text-muted); margin-top:0.2rem;';
+        const kb = (((item.wiki && item.wiki.bytes) || 0) / 1024).toFixed(1);
+        const tok = (item.wiki && item.wiki.estimated_tokens) || 0;
+        const mnCnt = (item.mnemosyne && item.mnemosyne.memories_count) || 0;
+        meta.textContent = kb + ' Ko (~' + tok + ' tok) · Mnemosyne: ' + mnCnt;
+
+        info.appendChild(topRow);
+        info.appendChild(meta);
+        div.appendChild(av);
+        div.appendChild(info);
+        div.addEventListener('click', () => loadAgentMemoryDetail(item.agent_name, false));
+        listEl.appendChild(div);
+      });
+    }
+
+    async function loadAgentMemoryDetail(agentName, forceRefresh) {
+      memSelectedAgentName = agentName;
+      renderMemAgentList();
+      document.getElementById('memEmptyState').style.display = 'none';
+      document.getElementById('memDetailContent').style.display = 'block';
+      document.getElementById('memAgentName').textContent = agentName;
+      document.getElementById('memAgentAvatar').src = getAgentAvatarUrl(agentName);
+      document.getElementById('memHeaderMeta').textContent = 'Chargement du détail...';
+
+      try {
+        const qs = forceRefresh ? '?refresh=true' : '';
+        const resp = await fetch('/api/agents/' + encodeURIComponent(agentName) + '/memories' + qs);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const detail = await resp.json();
+        renderAgentMemoryDetail(detail);
+      } catch (e) {
+        document.getElementById('memHeaderMeta').textContent = 'Erreur: ' + e.message;
+      }
+    }
+
+    function appendInlineMarkdown(parent, text) {
+      const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+      let lastIdx = 0;
+      let match;
+      while ((match = tokenRe.exec(text)) !== null) {
+        if (match.index > lastIdx) {
+          parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+        }
+        const tok = match[0];
+        if (tok.startsWith('**') && tok.endsWith('**')) {
+          const strong = document.createElement('strong');
+          strong.textContent = tok.slice(2, -2);
+          parent.appendChild(strong);
+        } else if (tok.startsWith('`') && tok.endsWith('`')) {
+          const code = document.createElement('code');
+          code.textContent = tok.slice(1, -1);
+          parent.appendChild(code);
+        } else if (tok.startsWith('[')) {
+          const closeBracket = tok.indexOf('](');
+          if (closeBracket > 1) {
+            const label = tok.slice(1, closeBracket);
+            const url = tok.slice(closeBracket + 2, -1);
+            if (/^https?:\/\//i.test(url)) {
+              const a = document.createElement('a');
+              a.href = url;
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+              a.style.cssText = 'color:var(--accent-cyan); text-decoration:underline;';
+              a.textContent = label;
+              parent.appendChild(a);
+            } else {
+              parent.appendChild(document.createTextNode(tok));
+            }
+          }
+        }
+        lastIdx = tokenRe.lastIndex;
+      }
+      if (lastIdx < text.length) {
+        parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+      }
+    }
+
+    function renderSafeMarkdown(container, markdown) {
+      container.replaceChildren();
+      if (!markdown) {
+        const empty = document.createElement('p');
+        empty.style.color = 'var(--text-muted)';
+        empty.textContent = 'Aucun contenu memory.md disponible pour cet agent.';
+        container.appendChild(empty);
+        return;
+      }
+
+      const lines = markdown.split(/\r?\n/);
+      let inCodeBlock = false;
+      let codeLines = [];
+      let currentList = null;
+
+      function flushList() {
+        if (currentList) {
+          container.appendChild(currentList);
+          currentList = null;
+        }
+      }
+
+      for (const line of lines) {
+        if (line.trim().startsWith('```')) {
+          flushList();
+          if (inCodeBlock) {
+            const pre = document.createElement('pre');
+            const code = document.createElement('code');
+            code.textContent = codeLines.join('\n');
+            pre.appendChild(code);
+            container.appendChild(pre);
+            codeLines = [];
+            inCodeBlock = false;
+          } else {
+            inCodeBlock = true;
+          }
+          continue;
+        }
+        if (inCodeBlock) {
+          codeLines.push(line);
+          continue;
+        }
+
+        const trimmed = line.trim();
+        if (trimmed === '') {
+          flushList();
+          continue;
+        }
+        if (trimmed.startsWith('### ')) {
+          flushList();
+          const h3 = document.createElement('h3');
+          appendInlineMarkdown(h3, trimmed.slice(4));
+          container.appendChild(h3);
+        } else if (trimmed.startsWith('## ')) {
+          flushList();
+          const h2 = document.createElement('h2');
+          appendInlineMarkdown(h2, trimmed.slice(3));
+          container.appendChild(h2);
+        } else if (trimmed.startsWith('# ')) {
+          flushList();
+          const h1 = document.createElement('h1');
+          appendInlineMarkdown(h1, trimmed.slice(2));
+          container.appendChild(h1);
+        } else if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+          if (!currentList) {
+            currentList = document.createElement('ul');
+          }
+          const li = document.createElement('li');
+          appendInlineMarkdown(li, trimmed.slice(2));
+          currentList.appendChild(li);
+        } else {
+          flushList();
+          const p = document.createElement('p');
+          p.style.marginBottom = '0.45rem';
+          appendInlineMarkdown(p, trimmed);
+          container.appendChild(p);
+        }
+      }
+      flushList();
+      if (inCodeBlock && codeLines.length > 0) {
+        const pre = document.createElement('pre');
+        const code = document.createElement('code');
+        code.textContent = codeLines.join('\n');
+        pre.appendChild(code);
+        container.appendChild(pre);
+      }
+    }
+
+    function renderAgentMemoryDetail(detail) {
+      const diag = detail.diagnostic || {};
+      const wiki = detail.wiki || {};
+      const mn = detail.mnemosyne || {};
+      const st = diag.health_status || 'EMPTY';
+
+      const badge = document.getElementById('memHealthBadge');
+      badge.className = 'mem-health-pill mem-health-' + st;
+      badge.textContent = st;
+
+      const kb = ((diag.bytes || 0) / 1024).toFixed(1);
+      const commitInfo = wiki.last_commit_date ? (' · Dernier commit : ' + wiki.last_commit_date.slice(0, 10)) : '';
+      document.getElementById('memHeaderMeta').textContent =
+        kb + ' Ko · ' + (diag.lines || 0) + ' lignes · ~' + (diag.estimated_tokens || 0) + ' tokens · ' + (diag.sections_count || 0) + ' sections' + commitInfo;
+
+      const ghLink = document.getElementById('memGithubLink');
+      ghLink.href = wiki.github_memory_url || '#';
+
+      // Wiki subview
+      const wikiBanner = document.getElementById('memWikiStatusBanner');
+      wikiBanner.replaceChildren();
+      if (!wiki.reachable && wiki.error) {
+        wikiBanner.style.color = 'var(--amber)';
+        wikiBanner.textContent = '⚠️ Dégradation gracieuse GitHub : ' + wiki.error;
+      } else if (wiki.last_commit_message) {
+        wikiBanner.style.color = 'var(--text-muted)';
+        wikiBanner.textContent = 'Dernier commit (' + (wiki.last_commit_sha || '') + ') : ' + wiki.last_commit_message;
+      }
+
+      const filesEl = document.getElementById('memWikiFiles');
+      filesEl.replaceChildren();
+      (wiki.files || []).forEach(f => {
+        const chip = document.createElement('a');
+        chip.className = 'badge-pill mono';
+        chip.style.cssText = 'background:rgba(56,189,248,0.12); color:#7dd3fc; border:1px solid rgba(56,189,248,0.3); text-decoration:none; font-size:0.74rem;';
+        chip.textContent = '📄 ' + f.name + ' (' + f.size + ' o)';
+        if (f.html_url && /^https?:\/\//i.test(f.html_url)) {
+          chip.href = f.html_url;
+          chip.target = '_blank';
+          chip.rel = 'noopener noreferrer';
+        }
+        filesEl.appendChild(chip);
+      });
+
+      renderSafeMarkdown(document.getElementById('memWikiMarkdown'), wiki.memory_md_content);
+
+      // Mnemosyne subview
+      const mnBanner = document.getElementById('memMnemosyneBanner');
+      mnBanner.style.color = mn.reachable ? 'var(--emerald)' : 'var(--amber)';
+      mnBanner.textContent = mn.reachable
+        ? '✅ Mnemosyne connecté'
+        : ('⚠️ Mnemosyne indisponible (dégradation gracieuse) : ' + (mn.error || 'injoignable'));
+
+      const actorEl = document.getElementById('memMnemosyneActor');
+      actorEl.replaceChildren();
+      const actorTitle = document.createElement('div');
+      actorTitle.className = 'cap-section-title';
+      actorTitle.textContent = '👤 Profil Acteur Mnemosyne';
+      actorEl.appendChild(actorTitle);
+      if (mn.actor) {
+        const pre = document.createElement('pre');
+        pre.className = 'prompt-box';
+        pre.style.maxHeight = '160px';
+        pre.textContent = JSON.stringify(mn.actor, null, 2);
+        actorEl.appendChild(pre);
+      } else {
+        const p = document.createElement('p');
+        p.style.cssText = 'color:var(--text-muted); font-size:0.8rem;';
+        p.textContent = 'Aucun acteur enregistré pour cet agent dans Mnemosyne.';
+        actorEl.appendChild(p);
+      }
+
+      renderMnemosyneListSection('memMnemosyneDecisions', '⚖️ Décisions Récentes (' + (mn.decisions || []).length + ')', mn.decisions || [], 'Aucune décision enregistrée.');
+      renderMnemosyneListSection('memMnemosyneSearch', '🔍 Extraits RAG & Souvenirs (' + (mn.search_results || []).length + ')', mn.search_results || [], 'Aucun chunk RAG trouvé.');
+      renderMnemosyneListSection('memMnemosyneAudit', '📜 Traces Audit AI-DLC (' + (mn.audit_entries || []).length + ')', mn.audit_entries || [], 'Aucune trace d\'audit récente.');
+
+      // Diagnostic subview
+      const pct = Math.min(100, Math.round(((diag.bytes || 0) / 20480) * 100));
+      const bar = document.getElementById('memGaugeBar');
+      bar.style.width = pct + '%';
+      bar.style.background = st === 'BLOATED' ? 'var(--ruby)' : (st === 'OK' ? 'var(--emerald)' : 'var(--amber)');
+      document.getElementById('memGaugeLabel').textContent =
+        kb + ' Ko / 20.0 Ko (' + pct + '% · ~' + (diag.estimated_tokens || 0) + ' tokens)';
+
+      const anomEl = document.getElementById('memAnomaliesList');
+      anomEl.replaceChildren();
+      if ((diag.anomalies || []).length === 0) {
+        const p = document.createElement('p');
+        p.style.color = 'var(--emerald)';
+        p.textContent = '✅ Aucune anomalie détectée.';
+        anomEl.appendChild(p);
+      } else {
+        diag.anomalies.forEach(a => {
+          const row = document.createElement('div');
+          row.style.cssText = 'padding:0.45rem 0; border-bottom:1px solid rgba(255,255,255,0.06);';
+          const sev = document.createElement('span');
+          sev.className = 'badge-pill mono';
+          sev.style.cssText = 'margin-right:0.4rem; font-size:0.68rem; ' +
+            (a.severity === 'high' ? 'background:rgba(244,63,94,0.18); color:#fb7185;' : 'background:rgba(245,158,11,0.18); color:#fbbf24;');
+          sev.textContent = a.severity.toUpperCase();
+          const msg = document.createElement('span');
+          msg.textContent = a.message;
+          row.appendChild(sev);
+          row.appendChild(msg);
+          anomEl.appendChild(row);
+        });
+      }
+
+      const recEl = document.getElementById('memRecommendationsList');
+      recEl.replaceChildren();
+      if ((diag.recommendations || []).length === 0) {
+        const p = document.createElement('p');
+        p.style.color = 'var(--text-muted)';
+        p.textContent = 'Aucune action requise pour le moment.';
+        recEl.appendChild(p);
+      } else {
+        diag.recommendations.forEach(r => {
+          const row = document.createElement('div');
+          row.style.cssText = 'padding:0.45rem 0; border-bottom:1px solid rgba(255,255,255,0.06);';
+          const title = document.createElement('div');
+          title.style.cssText = 'font-weight:700; color:#fff;';
+          title.textContent = '[' + r.priority + '] ' + r.title;
+          const act = document.createElement('div');
+          act.style.cssText = 'color:var(--text-muted); margin-top:0.15rem;';
+          act.textContent = r.action;
+          row.appendChild(title);
+          row.appendChild(act);
+          recEl.appendChild(row);
+        });
+      }
+
+      const secEl = document.getElementById('memSectionsBreakdown');
+      secEl.replaceChildren();
+      if ((diag.sections || []).length === 0) {
+        const p = document.createElement('p');
+        p.style.color = 'var(--text-muted)';
+        p.textContent = 'Aucune section Markdown analysée.';
+        secEl.appendChild(p);
+      } else {
+        diag.sections.forEach(s => {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex; justify-content:space-between; gap:0.75rem; padding:0.35rem 0; border-bottom:1px solid rgba(255,255,255,0.05);';
+          const left = document.createElement('span');
+          left.style.color = '#e2e8f0';
+          left.textContent = s.title;
+          const right = document.createElement('span');
+          right.className = 'mono';
+          right.style.color = 'var(--accent-cyan)';
+          right.textContent = (s.bytes / 1024).toFixed(1) + ' Ko · ' + s.lines + ' L · ~' + s.estimated_tokens + ' tok (' + s.percentage + '%)';
+          row.appendChild(left);
+          row.appendChild(right);
+          secEl.appendChild(row);
+        });
+      }
+
+      document.getElementById('memOptPrompt').textContent = diag.optimization_prompt || '';
+    }
+
+    function renderMnemosyneListSection(containerId, titleText, items, emptyText) {
+      const el = document.getElementById(containerId);
+      el.replaceChildren();
+      const title = document.createElement('div');
+      title.className = 'cap-section-title';
+      title.textContent = titleText;
+      el.appendChild(title);
+      if (!items || items.length === 0) {
+        const p = document.createElement('p');
+        p.style.cssText = 'color:var(--text-muted); font-size:0.8rem;';
+        p.textContent = emptyText;
+        el.appendChild(p);
+        return;
+      }
+      items.slice(0, 10).forEach(item => {
+        const card = document.createElement('pre');
+        card.className = 'prompt-box';
+        card.style.cssText = 'margin-bottom:0.5rem; max-height:140px; overflow:auto; font-size:0.74rem;';
+        card.textContent = typeof item === 'string' ? item : JSON.stringify(item, null, 2);
+        el.appendChild(card);
+      });
+    }
+
+    document.getElementById('btnReloadMemories').addEventListener('click', () => loadMemoriesList(true));
+    document.getElementById('memAgentFilter').addEventListener('input', renderMemAgentList);
+    document.getElementById('memHealthFilter').addEventListener('change', renderMemAgentList);
+    document.getElementById('btnCopyOptPrompt').addEventListener('click', async () => {
+      const txt = document.getElementById('memOptPrompt').textContent || '';
+      const btn = document.getElementById('btnCopyOptPrompt');
+      try {
+        await navigator.clipboard.writeText(txt);
+        btn.textContent = '✅ Copié !';
+        setTimeout(() => { btn.textContent = '📋 Copier le prompt'; }, 1800);
+      } catch (_) {
+        btn.textContent = '⚠️ Copier manuellement';
+      }
+    });
   </script>
 </body>
 </html>
@@ -3731,6 +4479,7 @@ mod tests {
                     quota_cache_path: None,
                 },
             )),
+            memories_cache: Arc::new(crate::memories::MemoriesCache::new()),
         })
     }
 
@@ -3864,6 +4613,56 @@ mod tests {
         assert!(DASHBOARD_HTML.contains("capSkillsCatalog"));
         assert!(DASHBOARD_HTML.contains("btnPreviewGitOps"));
         assert!(DASHBOARD_HTML.contains("btnSubmitGitOpsPr"));
+    }
+
+    #[test]
+    fn test_dashboard_html_contains_memories_portal() {
+        assert!(DASHBOARD_HTML.contains(r#"data-view="view-memories""#));
+        assert!(DASHBOARD_HTML.contains(r#"id="view-memories""#));
+        assert!(DASHBOARD_HTML.contains("memAgentList"));
+        assert!(DASHBOARD_HTML.contains("memDetailPanel"));
+        assert!(DASHBOARD_HTML.contains("memWikiMarkdown"));
+        assert!(DASHBOARD_HTML.contains("memOptPrompt"));
+        assert!(DASHBOARD_HTML.contains("/api/agents/memories"));
+    }
+
+    #[tokio::test]
+    async fn test_web_memories_endpoints_validation_and_response() {
+        let state = build_test_web_state().await;
+        let app = Router::new()
+            .route("/api/agents/memories", get(agents_memories_handler))
+            .route(
+                "/api/agents/:name/memories",
+                get(agent_memory_detail_handler),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // Invalid agent name must be rejected with 400
+        let bad_resp = client
+            .get(format!("{}/api/agents/bad$agent/memories", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // List endpoint returns 200 with graceful degradation even if external sources are unreachable
+        let list_resp = client
+            .get(format!("{}/api/agents/memories", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: serde_json::Value = list_resp.json().await.unwrap();
+        assert_eq!(list_json["status"], "ok");
+        assert!(list_json["count"].as_u64().unwrap() >= 1);
     }
 
     #[test]
