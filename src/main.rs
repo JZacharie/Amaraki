@@ -17,6 +17,7 @@ mod auth;
 mod capabilities;
 mod gatekeeper;
 mod k8s;
+mod memories;
 mod metrics;
 mod mnemosyne;
 mod openobserve;
@@ -248,6 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         slack_notifier: slack_notifier.clone(),
         gradium_tts: gradium_tts.clone(),
         quota_client: quota_client.clone(),
+        memories_cache: Arc::new(memories::MemoriesCache::new()),
     });
 
     // Tâche d'arrière-plan : synchronisation périodique des Jobs Kubernetes et statut
@@ -276,6 +278,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/api/agents/capabilities",
             get(web::agents_capabilities_handler),
+        )
+        .route("/api/agents/memories", get(web::agents_memories_handler))
+        .route(
+            "/api/agents/:name/memories",
+            get(web::agent_memory_detail_handler),
         )
         .route("/api/skills/catalog", get(web::skills_catalog_handler))
         .route(
