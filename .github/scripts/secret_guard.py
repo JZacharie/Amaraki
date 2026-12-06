@@ -93,6 +93,36 @@ SAFE_PLACEHOLDERS = {
     "todo", "fixme", "test", "mock", "default", "redacted", "miiepqibaakcaqea...",
 }
 
+RISKY_WORKFLOW_TRIGGERS = {
+    "pull_request_target",
+    "issues",
+    "issue_comment",
+    "workflow_run",
+    "discussion",
+    "discussion_comment",
+    "pull_request_review",
+    "pull_request_review_comment",
+}
+
+HIGH_PRIV_WRITE_SCOPES = {
+    "contents",
+    "packages",
+    "id-token",
+    "actions",
+    "security-events",
+    "deployments",
+    "environments",
+    "attestations",
+}
+
+UNTRUSTED_WORKFLOW_EXPR_RE = re.compile(
+    r"\$\{\{\s*(?:"
+    r"github\.event\.(?:issue|comment|review|discussion|pages|inputs)\.[^}]+"
+    r"|github\.event\.pull_request\.(?:title|body|head\.(?:ref|label|repo\.full_name))[^}]*"
+    r"|github\.head_ref"
+    r")\s*\}\}"
+)
+
 
 def _derive_keys(master_key: str, salt: bytes) -> Tuple[bytes, bytes]:
     """Dérive une clé de chiffrement (32o) et une clé MAC (32o) via PBKDF2-HMAC-SHA256."""
@@ -247,6 +277,232 @@ def scan_file_content(rel_path: str, content: str) -> List[str]:
     return findings
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Supprime un commentaire YAML hors guillemets."""
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i]
+    return line
+
+
+def _extract_workflow_triggers(lines: List[str]) -> set:
+    """Extrait les déclencheurs top-level sous `on:` sans dépendance PyYAML."""
+    triggers = set()
+    in_on = False
+    on_child_indent: Optional[int] = None
+
+    for raw in lines:
+        code = _strip_yaml_comment(raw).rstrip()
+        if not code.strip():
+            continue
+        indent = len(code) - len(code.lstrip(" "))
+        stripped = code.strip()
+
+        if indent == 0:
+            if stripped.startswith("on:"):
+                in_on = True
+                on_child_indent = None
+                rest = stripped[3:].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    for item in rest[1:-1].split(","):
+                        name = item.strip().strip("'\"")
+                        if name:
+                            triggers.add(name)
+                    in_on = False
+                elif rest and not rest.startswith("#"):
+                    triggers.add(rest.strip("'\""))
+                    in_on = False
+            else:
+                in_on = False
+                on_child_indent = None
+            continue
+
+        if in_on:
+            if on_child_indent is None:
+                on_child_indent = indent
+            if indent == on_child_indent:
+                key = stripped.lstrip("- ").split(":", 1)[0].strip().strip("'\"")
+                if key:
+                    triggers.add(key)
+    return triggers
+
+
+def scan_workflow_content(rel_path: str, content: str) -> List[str]:
+    """Audit statique CVE-2026-85259 d'un workflow GitHub Actions (.github/workflows/*.yml)."""
+    findings: List[str] = []
+    norm_path = rel_path.replace("\\", "/")
+    lines = content.splitlines()
+    triggers = _extract_workflow_triggers(lines)
+    risky_triggers = sorted(triggers & RISKY_WORKFLOW_TRIGGERS)
+
+    in_permissions = False
+    perm_indent: Optional[int] = None
+    in_run_block = False
+    run_indent: Optional[int] = None
+    in_checkout_step = False
+    checkout_indent = 0
+    checkout_line = 0
+    checkout_has_persist_false = False
+    checkout_ignored = False
+    checkout_untrusted_ref_line: Optional[int] = None
+
+    def _flush_checkout() -> None:
+        nonlocal in_checkout_step
+        if not in_checkout_step:
+            return
+        if risky_triggers and not checkout_has_persist_false and not checkout_ignored:
+            findings.append(
+                f"[{norm_path}:{checkout_line}] 🚨 actions/checkout sans `persist-credentials: false` "
+                f"avec déclencheur à risque ({', '.join(risky_triggers)})"
+            )
+        if "pull_request_target" in triggers and checkout_untrusted_ref_line is not None and not checkout_ignored:
+            findings.append(
+                f"[{norm_path}:{checkout_untrusted_ref_line}] 🚨 pull_request_target effectue un checkout "
+                f"du code PR non fiable (github.event.pull_request.head)"
+            )
+        in_checkout_step = False
+
+    for line_no, raw in enumerate(lines, start=1):
+        ignored = is_line_allowlisted(raw)
+        code = _strip_yaml_comment(raw).rstrip()
+        if not code.strip():
+            continue
+        indent = len(code) - len(code.lstrip(" "))
+        stripped = code.strip()
+        key_part = stripped[2:].strip() if stripped.startswith("- ") else stripped
+
+        # 1. Suivi des blocs `run: |` / `run: >`
+        if in_run_block:
+            if run_indent is not None and indent > run_indent:
+                if not ignored:
+                    for m in UNTRUSTED_WORKFLOW_EXPR_RE.finditer(code):
+                        findings.append(
+                            f"[{norm_path}:{line_no}] 🚨 Interpolation non fiable `{m.group(0)}` dans `run:` "
+                            f"(passez la valeur via `env:`)"
+                        )
+                continue
+            in_run_block = False
+            run_indent = None
+
+        # 2. Suivi des blocs `actions/checkout`
+        if in_checkout_step:
+            if stripped.startswith("- ") and indent <= checkout_indent:
+                _flush_checkout()
+            elif indent <= checkout_indent and not stripped.startswith("with:") and not stripped.startswith("persist-credentials:") and not stripped.startswith("ref:"):
+                _flush_checkout()
+            else:
+                if ignored:
+                    checkout_ignored = True
+                if re.match(r"^persist-credentials\s*:\s*false\b", key_part, re.IGNORECASE):
+                    checkout_has_persist_false = True
+                if re.match(r"^ref\s*:.*github\.event\.pull_request\.head", key_part):
+                    checkout_untrusted_ref_line = line_no
+
+        # 3. Détection de `uses: actions/checkout@...`
+        if re.match(r"^uses\s*:\s*actions/checkout@", key_part):
+            _flush_checkout()
+            in_checkout_step = True
+            checkout_indent = indent
+            checkout_line = line_no
+            checkout_has_persist_false = False
+            checkout_ignored = ignored
+            checkout_untrusted_ref_line = None
+            continue
+
+        # 4. Détection `permissions:` et scopes `write` / `write-all`
+        if re.match(r"^permissions\s*:", key_part):
+            val = key_part.split(":", 1)[1].strip()
+            if val == "write-all" and not ignored:
+                findings.append(
+                    f"[{norm_path}:{line_no}] 🚨 `permissions: write-all` interdit (principe du moindre privilège)"
+                )
+                in_permissions = False
+            elif not val:
+                in_permissions = True
+                perm_indent = indent
+            else:
+                in_permissions = False
+            continue
+
+        if in_permissions:
+            if perm_indent is not None and indent <= perm_indent:
+                in_permissions = False
+                perm_indent = None
+            elif ":" in key_part and not ignored:
+                scope, level = [p.strip() for p in key_part.split(":", 1)]
+                if level == "write-all" or scope == "write-all":
+                    findings.append(
+                        f"[{norm_path}:{line_no}] 🚨 Permission `write-all` interdite"
+                    )
+                elif level == "write" and risky_triggers:
+                    if "pull_request_target" in triggers:
+                        findings.append(
+                            f"[{norm_path}:{line_no}] 🚨 `pull_request_target` avec permission `{scope}: write` "
+                            f"sans garde-fou explicite"
+                        )
+                    elif scope in HIGH_PRIV_WRITE_SCOPES:
+                        findings.append(
+                            f"[{norm_path}:{line_no}] 🚨 Déclencheur à risque ({', '.join(risky_triggers)}) "
+                            f"avec permission privilégiée `{scope}: write`"
+                        )
+
+        # 5. Détection des blocs `run:` (monoligne ou multiligne)
+        run_match = re.match(r"^run\s*:\s*(.*)$", key_part)
+        if run_match:
+            run_val = run_match.group(1).strip()
+            if run_val.startswith(("|", ">")):
+                in_run_block = True
+                run_indent = indent + (2 if stripped.startswith("- ") else 0)
+            elif not ignored:
+                for m in UNTRUSTED_WORKFLOW_EXPR_RE.finditer(run_val):
+                    findings.append(
+                        f"[{norm_path}:{line_no}] 🚨 Interpolation non fiable `{m.group(0)}` dans `run:` "
+                        f"(passez la valeur via `env:`)"
+                    )
+
+    _flush_checkout()
+    return findings
+
+
+def cmd_audit_workflows(repo_root: Path) -> int:
+    """Audite tous les workflows `.github/workflows/*.yml|*.yaml` contre CVE-2026-85259."""
+    wf_dir = repo_root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        print("ℹ️ Secret-Guard : Aucun répertoire .github/workflows trouvé.")
+        return 0
+
+    wf_files = sorted(
+        p for p in wf_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
+    )
+    errors: List[str] = []
+    for wf in wf_files:
+        rel = str(wf.relative_to(repo_root))
+        try:
+            content = wf.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        errors.extend(scan_workflow_content(rel, content))
+
+    if errors:
+        print("==================================================================", file=sys.stderr)
+        print("🛑 SECRET-GUARD : ÉCART DE SÉCURITÉ WORKFLOW GITHUB ACTIONS (CVE-2026-85259) !", file=sys.stderr)
+        print("==================================================================", file=sys.stderr)
+        for err in errors:
+            print(f"  {err}", file=sys.stderr)
+        return 1
+
+    print(f"✅ Secret-Guard : {len(wf_files)} workflow(s) GitHub Actions conforme(s) (CVE-2026-85259).")
+    return 0
+
+
 def list_target_files(repo_root: Path, staged_only: bool) -> List[Path]:
     """Liste les fichiers à scanner (staged uniquement ou tout l'arbre Git)."""
     cmd = (
@@ -353,6 +609,8 @@ def main() -> int:
     p_ver = sub.add_parser("verify-encrypted", help="Vérifie l'intégrité HMAC/AES de tous les secrets ENC[...]")
     p_ver.add_argument("--require-key", action="store_true", help="Exige que SECRET_ENCRYPTION_KEY soit défini")
 
+    sub.add_parser("audit-workflows", help="Audite les workflows .github/workflows/*.yml (CVE-2026-85259)")
+
     p_enc = sub.add_parser("encrypt", help="Chiffre une chaîne avec SECRET_ENCRYPTION_KEY")
     p_enc.add_argument("plaintext", help="Valeur secrète à chiffrer")
 
@@ -372,6 +630,8 @@ def main() -> int:
         return cmd_scan(repo_root, staged_only=args.staged and not args.all)
     elif args.command == "verify-encrypted":
         return cmd_verify_encrypted(repo_root, require_key=args.require_key)
+    elif args.command == "audit-workflows":
+        return cmd_audit_workflows(repo_root)
     elif args.command == "encrypt":
         key = get_master_key(required=True)
         print(encrypt_secret(args.plaintext, key))
