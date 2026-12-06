@@ -36,6 +36,17 @@ pub struct AgentResourcesConfig {
     pub memory_limit: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentNfsMount {
+    pub name: String,
+    pub server: String,
+    pub path: String,
+    #[serde(alias = "mountPath")]
+    pub mount_path: String,
+    #[serde(default, alias = "readOnly")]
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfigMapData {
     pub name: String,
@@ -61,6 +72,8 @@ pub struct AgentConfigMapData {
     pub active_deadline_seconds: Option<i64>,
     #[serde(default)]
     pub resources: Option<AgentResourcesConfig>,
+    #[serde(default, alias = "nfsMounts")]
+    pub nfs_mounts: Option<Vec<AgentNfsMount>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +226,7 @@ pub async fn get_agent_config(
                         service_account: None,
                         active_deadline_seconds: None,
                         resources: None,
+                        nfs_mounts: None,
                     }));
                 }
             }
@@ -1095,6 +1109,35 @@ async fn spawn_agent_job_internal(
                 "name": "antigravity-auth",
                 "persistentVolumeClaim": {
                     "claimName": auth_pvc
+                }
+            }));
+        }
+    }
+
+    if let Some(mounts) = maybe_config.as_ref().and_then(|c| c.nfs_mounts.as_ref()) {
+        for mount in mounts {
+            let vol_name = mount.name.trim();
+            let server = mount.server.trim();
+            let nfs_path = mount.path.trim();
+            let mount_path = mount.mount_path.trim();
+            if vol_name.is_empty()
+                || server.is_empty()
+                || nfs_path.is_empty()
+                || mount_path.is_empty()
+            {
+                continue;
+            }
+            volume_mounts.push(json!({
+                "name": vol_name,
+                "mountPath": mount_path,
+                "readOnly": mount.read_only
+            }));
+            volumes.push(json!({
+                "name": vol_name,
+                "nfs": {
+                    "server": server,
+                    "path": nfs_path,
+                    "readOnly": mount.read_only
                 }
             }));
         }

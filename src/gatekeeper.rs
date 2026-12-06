@@ -282,13 +282,17 @@ impl GatekeeperStore {
         if lower.contains("opencode-deezer")
             || lower.contains("deezer-agent")
             || lower.contains("deezer")
+            || lower.contains("deemix")
             || lower.contains("mpacer")
             || lower.contains("playlist")
             || lower.contains("musique")
+            || lower.contains("chanson")
+            || lower.contains("lyrics")
+            || lower.contains("paroles")
         {
             return (
                 "opencode-deezer".to_string(),
-                "consulter les playlists Deezer synchronisées par M-Pacer et préparer leur transfert USB"
+                "gérer les téléchargements Deezer/Deemix, la déduplication, les paroles (.lrc) et le classement Jellyfin"
                     .to_string(),
             );
         }
