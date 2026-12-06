@@ -302,6 +302,8 @@ pub struct ExecutionRecord {
     pub phase: Option<String>,
     #[serde(default)]
     pub prompt_hash: Option<String>,
+    #[serde(default)]
+    pub token_usage: Option<crate::openobserve::TokenUsageSummary>,
 }
 
 fn build_prompt_preview(prompt: &str) -> String {
@@ -957,6 +959,7 @@ impl MetricsStore {
             unit_id: None,
             phase: Some("initialization".to_string()),
             prompt_hash: Some(prompt_hash),
+            token_usage: None,
         };
         {
             let mut recents = self.recent_executions.write().await;
@@ -1013,6 +1016,7 @@ impl MetricsStore {
 
         if let Some(ref rec) = completed_record {
             self.persist_decision_async("agent_completion", rec);
+            self.spawn_token_usage_enrichment(rec.id.clone(), rec.pod_name.clone(), rec.started_at);
         }
 
         if target_agent.is_empty() {
@@ -1128,6 +1132,18 @@ impl MetricsStore {
         }
         if let Some(ref rec) = updated_record {
             self.persist_decision_async("agent_report", rec);
+            if rec
+                .token_usage
+                .as_ref()
+                .map(|t| !t.available)
+                .unwrap_or(true)
+            {
+                self.spawn_token_usage_enrichment(
+                    rec.id.clone(),
+                    rec.pod_name.clone(),
+                    rec.started_at,
+                );
+            }
         }
     }
 
@@ -1169,8 +1185,31 @@ impl MetricsStore {
                 if existing.pod_name.is_none() {
                     existing.pod_name = record.pod_name;
                 }
+                if existing
+                    .token_usage
+                    .as_ref()
+                    .map(|t| !t.available)
+                    .unwrap_or(true)
+                    && record
+                        .token_usage
+                        .as_ref()
+                        .map(|t| t.available)
+                        .unwrap_or(false)
+                {
+                    existing.token_usage = record.token_usage;
+                }
                 return;
             }
+
+            let should_enrich_tokens = record.status != ExecutionStatus::Running
+                && record
+                    .token_usage
+                    .as_ref()
+                    .map(|t| !t.available)
+                    .unwrap_or(true);
+            let job_id_for_tokens = record.id.clone();
+            let pod_for_tokens = record.pod_name.clone();
+            let started_for_tokens = record.started_at;
 
             recents.push_front(record.clone());
             let mut sorted: Vec<ExecutionRecord> = recents.drain(..).collect();
@@ -1179,9 +1218,54 @@ impl MetricsStore {
             for item in sorted {
                 recents.push_back(item);
             }
+            drop(recents);
+
+            if should_enrich_tokens {
+                self.spawn_token_usage_enrichment(
+                    job_id_for_tokens,
+                    pod_for_tokens,
+                    started_for_tokens,
+                );
+            }
         }
 
         self.persist_decision_async("k8s_upsert", &record);
+    }
+
+    pub async fn set_execution_token_usage(
+        &self,
+        job_id: &str,
+        token_usage: crate::openobserve::TokenUsageSummary,
+    ) {
+        let mut recents = self.recent_executions.write().await;
+        if let Some(exec) = recents.iter_mut().find(|e| e.id == job_id) {
+            exec.token_usage = Some(token_usage);
+        }
+    }
+
+    fn spawn_token_usage_enrichment(
+        &self,
+        job_id: String,
+        pod_name: Option<String>,
+        started_at: DateTime<Utc>,
+    ) {
+        let recents = Arc::clone(&self.recent_executions);
+        tokio::spawn(async move {
+            let summary = crate::openobserve::fetch_job_token_usage(
+                None,
+                None,
+                &job_id,
+                pod_name.as_deref(),
+                started_at,
+            )
+            .await;
+            if summary.available {
+                let mut guard = recents.write().await;
+                if let Some(exec) = guard.iter_mut().find(|e| e.id == job_id) {
+                    exec.token_usage = Some(summary);
+                }
+            }
+        });
     }
 
     pub async fn get_recent_executions(&self) -> Vec<ExecutionRecord> {
@@ -1661,6 +1745,7 @@ mod tests {
                 unit_id: None,
                 phase: None,
                 prompt_hash: None,
+                token_usage: None,
             })
             .await;
 
@@ -1704,6 +1789,7 @@ mod tests {
                 unit_id: None,
                 phase: None,
                 prompt_hash: None,
+                token_usage: None,
             })
             .await;
 
@@ -1977,5 +2063,55 @@ mod tests {
             "Expected Bearer auth on /api/v1/decisions, got {:?}",
             *captured
         );
+    }
+
+    #[tokio::test]
+    async fn test_execution_record_token_usage_serialization_and_enrichment() {
+        let store = MetricsStore::new();
+        store
+            .record_agent_spawn(
+                "job-tokens-1",
+                "agent-issue-delivery",
+                "Gemini 4 Hydrogen (Medium)",
+                "#ai",
+                "Implement feature #52",
+            )
+            .await;
+        store
+            .record_agent_completion("job-tokens-1", true, Some(42.5))
+            .await;
+
+        let usage = crate::openobserve::TokenUsageSummary {
+            available: true,
+            input_tokens: 12_345,
+            output_tokens: 678,
+            cache_read_tokens: 2_000,
+            total_tokens: 15_023,
+            source: "openobserve".to_string(),
+        };
+        store
+            .set_execution_token_usage("job-tokens-1", usage.clone())
+            .await;
+
+        let summary = store.get_dashboard_summary("amaraki").await;
+        let exec = summary
+            .recent_executions
+            .iter()
+            .find(|e| e.id == "job-tokens-1")
+            .expect("execution record present");
+        assert_eq!(exec.duration_secs, Some(42.5));
+        assert_eq!(exec.token_usage, Some(usage));
+
+        let serialized = serde_json::to_value(exec).unwrap();
+        assert_eq!(serialized["duration_secs"], 42.5);
+        assert_eq!(serialized["token_usage"]["available"], true);
+        assert_eq!(serialized["token_usage"]["input_tokens"], 12_345);
+        assert_eq!(serialized["token_usage"]["output_tokens"], 678);
+
+        // Backward compatibility: legacy JSON without token_usage deserializes with None
+        let mut legacy = serialized;
+        legacy.as_object_mut().unwrap().remove("token_usage");
+        let parsed: ExecutionRecord = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.token_usage.is_none());
     }
 }

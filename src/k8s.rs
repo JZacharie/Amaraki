@@ -2249,6 +2249,7 @@ pub async fn sync_jobs(
                             unit_id: None,
                             phase: Some("operations".to_string()),
                             prompt_hash,
+                            token_usage: None,
                         })
                         .await;
                     metrics
