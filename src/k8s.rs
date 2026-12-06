@@ -489,7 +489,7 @@ pub async fn spawn_agent_job(
 const ENV_AUDIT_SCRIPT: &str = r#"
 python3 -c '
 import os, re
-pattern = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|COOKIE|MCP_CONFIG|OPENCODE_CONFIG|CREDENTIAL)", re.IGNORECASE)
+pattern = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|COOKIE|ARL|MCP_CONFIG|OPENCODE_CONFIG|CREDENTIAL)", re.IGNORECASE)
 for k in sorted(os.environ.keys()):
     if pattern.search(k):
         print(f"  - {k}=[REDACTED/MASKED]")
@@ -1822,13 +1822,15 @@ else:
 
   exec_agy_with_stream() {
     WATCHER_STOP="/tmp/agy_watcher_stop"
-    rm -f "$WATCHER_STOP"
-    SEC_START="$SEC_START" WATCHER_STOP="$WATCHER_STOP" python3 -u -c "
+    WATCHER_STATE="/tmp/agy_watcher_state"
+    rm -f "$WATCHER_STOP" "$WATCHER_STATE"
+    SEC_START="$SEC_START" WATCHER_STOP="$WATCHER_STOP" WATCHER_STATE="$WATCHER_STATE" python3 -u -c "
 import glob, json, os, signal, time
 from datetime import datetime, timezone
 
 sec_start = int(os.environ.get('SEC_START', '0') or '0')
 stop_file = os.environ.get('WATCHER_STOP', '/tmp/agy_watcher_stop')
+state_file = os.environ.get('WATCHER_STATE', '/tmp/agy_watcher_state')
 brain_dirs = [
     os.path.expanduser('~/.gemini/antigravity-cli/brain'),
     os.path.expanduser('~/.gemini/antigravity/brain'),
@@ -1842,6 +1844,14 @@ def handle_stop(signum, frame):
 
 signal.signal(signal.SIGTERM, handle_stop)
 signal.signal(signal.SIGINT, handle_stop)
+
+def write_state(is_final):
+    try:
+        with open(state_file + '.tmp', 'w', encoding='utf-8') as sf:
+            sf.write(('1 ' if is_final else '0 ') + str(int(time.time())) + '\n')
+        os.replace(state_file + '.tmp', state_file)
+    except Exception:
+        pass
 
 def poll_once():
     seen_fps = set()
@@ -1881,8 +1891,12 @@ def poll_once():
                         c = int(ev.get('cache_read_tokens') or 0)
                         o = int(ev.get('output_tokens') or 0)
                         print(f'[{ts}] [AGY_STEP] step={step} | tools={tools_str} | in={i} cache={c} out={o}', flush=True)
+                        write_state(not tools)
                     elif ev.get('error'):
                         print(f'[{ts}] [AGY_ERR] step={step} | {ev.get(\"error\")}', flush=True)
+                        write_state(False)
+                    else:
+                        write_state(False)
             except Exception:
                 pass
 
@@ -1899,15 +1913,58 @@ poll_once()
     tail -n +1 -f "$TMP_LOG" 2>/dev/null &
     TAIL_PID=$!
 
-    wait "$AGY_PID"
+    # Watchdog anti-blocage post-final-response :
+    # agy peut rester bloqué après avoir émis sa réponse finale (démon interne ou
+    # tâche de fond oubliée), empêchant [GIT_PUSH_CHECK] et menant à DeadlineExceeded.
+    POST_FINAL_IDLE="${AGY_POST_FINAL_IDLE_SECS:-35}"
+    POST_FINAL_BG_IDLE="${AGY_POST_FINAL_BG_IDLE_SECS:-180}"
+    LAST_LOG_SIZE=0
+    LAST_LOG_TS=$(date +%s)
+    WATCHDOG_TERMINATED=0
+
+    while kill -0 "$AGY_PID" 2>/dev/null; do
+      sleep 2
+      NOW_TS=$(date +%s)
+      CUR_LOG_SIZE=$(wc -c < "$TMP_LOG" 2>/dev/null || echo 0)
+      if [ "$CUR_LOG_SIZE" != "$LAST_LOG_SIZE" ]; then
+        LAST_LOG_SIZE="$CUR_LOG_SIZE"
+        LAST_LOG_TS="$NOW_TS"
+      fi
+      if [ -f "$WATCHER_STATE" ]; then
+        FINAL_FLAG=$(awk '{print $1}' "$WATCHER_STATE" 2>/dev/null || echo 0)
+        FINAL_TS=$(awk '{print $2}' "$WATCHER_STATE" 2>/dev/null || echo 0)
+        if [ "$FINAL_FLAG" = "1" ] && [ "$FINAL_TS" -gt 0 ]; then
+          IDLE_EVT=$((NOW_TS - FINAL_TS))
+          IDLE_LOG=$((NOW_TS - LAST_LOG_TS))
+          LIMIT_SECS="$POST_FINAL_IDLE"
+          if tail -n 5 "$TMP_LOG" 2>/dev/null | grep -qi "waiting for .* background task"; then
+            LIMIT_SECS="$POST_FINAL_BG_IDLE"
+          fi
+          if [ "$IDLE_EVT" -ge "$LIMIT_SECS" ] && [ "$IDLE_LOG" -ge "$LIMIT_SECS" ]; then
+            TS_WD=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+            echo "[$TS_WD] [AGY_WATCHDOG] Réponse finale émise et aucune activité depuis ${IDLE_LOG}s — arrêt propre d'Antigravity CLI (PID $AGY_PID) pour finaliser le Job."
+            WATCHDOG_TERMINATED=1
+            kill -TERM "$AGY_PID" 2>/dev/null || true
+            sleep 2
+            kill -KILL "$AGY_PID" 2>/dev/null || true
+            break
+          fi
+        fi
+      fi
+    done
+
+    wait "$AGY_PID" 2>/dev/null
     EXIT_CODE=$?
+    if [ "$WATCHDOG_TERMINATED" -eq 1 ]; then
+      EXIT_CODE=0
+    fi
 
     touch "$WATCHER_STOP"
     kill -TERM "$TAIL_PID" "$WATCHER_PID" 2>/dev/null || true
     sleep 0.5
     kill -KILL "$TAIL_PID" "$WATCHER_PID" 2>/dev/null || true
     wait "$TAIL_PID" "$WATCHER_PID" 2>/dev/null || true
-    rm -f "$WATCHER_STOP"
+    rm -f "$WATCHER_STOP" "$WATCHER_STATE"
   }
 
   TMP_LOG="/tmp/agy_run.log"
