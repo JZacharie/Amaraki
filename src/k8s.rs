@@ -1778,11 +1778,14 @@ else:
   }
 
   exec_agy_with_stream() {
-    SEC_START="$SEC_START" python3 -u -c "
+    WATCHER_STOP="/tmp/agy_watcher_stop"
+    rm -f "$WATCHER_STOP"
+    SEC_START="$SEC_START" WATCHER_STOP="$WATCHER_STOP" python3 -u -c "
 import glob, json, os, signal, time
 from datetime import datetime, timezone
 
 sec_start = int(os.environ.get('SEC_START', '0') or '0')
+stop_file = os.environ.get('WATCHER_STOP', '/tmp/agy_watcher_stop')
 brain_dir = os.path.expanduser('~/.gemini/antigravity/brain')
 offsets = {}
 running = True
@@ -1831,24 +1834,31 @@ def poll_once():
         except Exception:
             pass
 
-while running:
+while running and not os.path.exists(stop_file):
     poll_once()
     time.sleep(0.5)
 poll_once()
 " &
     WATCHER_PID=$!
 
-    rm -f "$STATUS_FILE"
-    ( run_agy_once; echo $? > "$STATUS_FILE" ) 2>&1 | tee "$TMP_LOG"
-    EXIT_CODE=$(cat "$STATUS_FILE" 2>/dev/null || echo 1)
-    rm -f "$STATUS_FILE"
+    : > "$TMP_LOG"
+    run_agy_once > "$TMP_LOG" 2>&1 &
+    AGY_PID=$!
+    tail -n +1 -f "$TMP_LOG" 2>/dev/null &
+    TAIL_PID=$!
 
-    kill -TERM "$WATCHER_PID" 2>/dev/null || true
-    wait "$WATCHER_PID" 2>/dev/null || true
+    wait "$AGY_PID"
+    EXIT_CODE=$?
+
+    touch "$WATCHER_STOP"
+    kill -TERM "$TAIL_PID" "$WATCHER_PID" 2>/dev/null || true
+    sleep 0.5
+    kill -KILL "$TAIL_PID" "$WATCHER_PID" 2>/dev/null || true
+    wait "$TAIL_PID" "$WATCHER_PID" 2>/dev/null || true
+    rm -f "$WATCHER_STOP"
   }
 
-  TMP_LOG="/tmp/agy_run_$$.log"
-  STATUS_FILE="/tmp/agy_status_$$"
+  TMP_LOG="/tmp/agy_run.log"
   DEFAULT_BACKUP_CSV="joseph.zacharie@gmail.com,ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org"
   ALL_CANDIDATES="$PRIMARY_ACC,$FALLBACK_ACC,${ANTIGRAVITY_BACKUP_ACCOUNTS:-${ANTIGRAVITY_ACCOUNTS:-$DEFAULT_BACKUP_CSV}}"
   TRIED_ACCS=","
