@@ -2577,6 +2577,9 @@ pub const DEFAULT_ALLOWED_MCP_HOSTS: &[&str] = &[
     "leclerc-mcp.leclerc-mcp.svc.cluster.local",
     "alexa-mcp.alexa-mcp.svc.cluster.local",
     "mail-mcp.mcp-suite.svc.cluster.local",
+    "chrome-devtools-mcp-dev.chrome-devtools-mcp-dev.svc.cluster.local",
+    "chrome-devtools-mcp-dev.mcp-suite.svc.cluster.local",
+    "chrome-devtools-mcp.mcp-suite.svc.cluster.local",
 ];
 
 /// Commandes locales autorisées par défaut pour les serveurs MCP.
@@ -4411,6 +4414,29 @@ mod tests {
             timeout: None,
         };
         assert!(validate_mcp_server_config(&server).is_empty());
+    }
+
+    #[test]
+    fn test_validate_mcp_server_config_accepts_chrome_devtools_mcp_dev_hosts() {
+        for url in [
+            "http://chrome-devtools-mcp-dev.chrome-devtools-mcp-dev.svc.cluster.local:8080/mcp",
+            "http://chrome-devtools-mcp-dev.mcp-suite.svc.cluster.local:8080/mcp",
+            "http://chrome-devtools-mcp.mcp-suite.svc.cluster.local:8080/mcp",
+        ] {
+            let server = McpServerConfig {
+                name: "chrome-devtools".to_string(),
+                server_type: Some("remote".to_string()),
+                url: Some(url.to_string()),
+                command: None,
+                args: vec![],
+                headers: None,
+                timeout: None,
+            };
+            assert!(
+                validate_mcp_server_config(&server).is_empty(),
+                "expected allowed URL: {url}"
+            );
+        }
     }
 
     #[test]
