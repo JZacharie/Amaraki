@@ -247,6 +247,51 @@ fn builtin_skills_catalog() -> Vec<SkillCatalogEntry> {
             version: Some("1.0.0".to_string()),
         },
         SkillCatalogEntry {
+            id: "planning".to_string(),
+            name: "planning".to_string(),
+            source: "builtin".to_string(),
+            description: "Planification en tranches verticales avec contrats et modes de défaillance (superpowers)"
+                .to_string(),
+            provenance_url: "https://github.com/obra/superpowers".to_string(),
+            version: Some("1.0.0".to_string()),
+        },
+        SkillCatalogEntry {
+            id: "verification".to_string(),
+            name: "verification".to_string(),
+            source: "builtin".to_string(),
+            description: "Porte de vérification stricte avec preuves fraîches avant toute PR (superpowers)"
+                .to_string(),
+            provenance_url: "https://github.com/obra/superpowers".to_string(),
+            version: Some("1.0.0".to_string()),
+        },
+        SkillCatalogEntry {
+            id: "systematic-debugging".to_string(),
+            name: "systematic-debugging".to_string(),
+            source: "builtin".to_string(),
+            description: "Diagnostic structuré en 4 phases avant tout correctif CI/QA (superpowers)"
+                .to_string(),
+            provenance_url: "https://github.com/obra/superpowers".to_string(),
+            version: Some("1.0.0".to_string()),
+        },
+        SkillCatalogEntry {
+            id: "google-labs-code/stitch-skills@design-md".to_string(),
+            name: "design-md".to_string(),
+            source: "github".to_string(),
+            description: "Synthèse de système de design sémantique DESIGN.md (Google Stitch)"
+                .to_string(),
+            provenance_url: "https://github.com/google-labs-code/stitch-skills".to_string(),
+            version: None,
+        },
+        SkillCatalogEntry {
+            id: "google-labs-code/stitch-skills@taste-design".to_string(),
+            name: "taste-design".to_string(),
+            source: "github".to_string(),
+            description: "Conception d'interfaces Web UI soignées et cohérentes (Google Stitch)"
+                .to_string(),
+            provenance_url: "https://github.com/google-labs-code/stitch-skills".to_string(),
+            version: None,
+        },
+        SkillCatalogEntry {
             id: "addyosmani/agent-skills@code-review-and-quality".to_string(),
             name: "code-review-and-quality".to_string(),
             source: "github".to_string(),
@@ -1453,6 +1498,17 @@ agents:
         let npm = classify_skill("npm:@modelcontextprotocol/server-filesystem");
         assert_eq!(npm.provenance, "npm");
         assert_eq!(npm.name, "@modelcontextprotocol/server-filesystem");
+
+        let dbg = classify_skill("systematic-debugging");
+        assert_eq!(dbg.provenance, "builtin");
+        assert!(dbg.installed);
+        assert!(dbg.provenance_url.contains("obra/superpowers"));
+
+        let stitch = classify_skill("google-labs-code/stitch-skills@design-md");
+        assert_eq!(stitch.provenance, "github");
+        assert!(stitch
+            .provenance_url
+            .contains("google-labs-code/stitch-skills"));
     }
 
     #[test]
