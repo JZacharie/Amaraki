@@ -292,6 +292,15 @@ fn builtin_skills_catalog() -> Vec<SkillCatalogEntry> {
             version: None,
         },
         SkillCatalogEntry {
+            id: "RinDig/icm-architect@icm-architect".to_string(),
+            name: "icm-architect".to_string(),
+            source: "github".to_string(),
+            description: "Structuration de workspaces et mémoires agents selon ICM (Interpretable Context Methodology)"
+                .to_string(),
+            provenance_url: "https://github.com/RinDig/icm-architect".to_string(),
+            version: None,
+        },
+        SkillCatalogEntry {
             id: "addyosmani/agent-skills@code-review-and-quality".to_string(),
             name: "code-review-and-quality".to_string(),
             source: "github".to_string(),
@@ -1509,6 +1518,16 @@ agents:
         assert!(stitch
             .provenance_url
             .contains("google-labs-code/stitch-skills"));
+
+        let icm = classify_skill("RinDig/icm-architect@icm-architect");
+        assert_eq!(icm.provenance, "github");
+        assert_eq!(icm.name, "icm-architect");
+        assert!(icm.installed);
+        assert_eq!(
+            icm.provenance_url,
+            "https://github.com/RinDig/icm-architect"
+        );
+        assert!(icm.description.contains("ICM"));
     }
 
     #[test]
