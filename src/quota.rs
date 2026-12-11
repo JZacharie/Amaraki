@@ -6,9 +6,7 @@ use tracing::{debug, warn};
 
 const DEFAULT_OPENOBSERVE_URL: &str =
     "http://o2-openobserve-router.openobserve.svc.cluster.local:5080/api/default";
-const DEFAULT_ACCOUNTS: [&str; 9] = [
-    "joseph.zacharie.ai3@gmail.com",
-    "joseph.zacharie@gmail.com",
+const DEFAULT_ACCOUNTS: [&str; 8] = [
     "ai1@zacharie.org",
     "ai2@zacharie.org",
     "ai3@zacharie.org",
@@ -16,6 +14,7 @@ const DEFAULT_ACCOUNTS: [&str; 9] = [
     "ai5@zacharie.org",
     "ai6@zacharie.org",
     "ai7@zacharie.org",
+    "joseph.zacharie.ai3@gmail.com",
 ];
 const DEFAULT_QUOTA_5H_TOKENS: u64 = 5_000_000;
 const DEFAULT_QUOTA_24H_TOKENS: u64 = 20_000_000;

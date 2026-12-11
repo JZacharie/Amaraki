@@ -820,10 +820,10 @@ async fn spawn_agent_job_internal(
     if is_antigravity {
         let primary_user = std::env::var("ANTIGRAVITY_USER")
             .or_else(|_| std::env::var("GOOGLE_EMAIL"))
-            .unwrap_or_else(|_| "joseph.zacharie.ai3@gmail.com".to_string());
+            .unwrap_or_else(|_| "ai1@zacharie.org".to_string());
         let fallback_user = std::env::var("ANTIGRAVITY_FALLBACK_USER")
             .or_else(|_| std::env::var("GOOGLE_FALLBACK_EMAIL"))
-            .unwrap_or_else(|_| "joseph.zacharie@gmail.com".to_string());
+            .unwrap_or_else(|_| "ai2@zacharie.org".to_string());
 
         let mut antigravity_config = json!({
             "model": &model,
@@ -1382,8 +1382,8 @@ try:
         s = json.load(f)
 except Exception:
     s = {}
-primary_u = os.environ.get('ANTIGRAVITY_USER') or os.environ.get('GOOGLE_EMAIL') or 'joseph.zacharie.ai3@gmail.com'
-fallback_u = os.environ.get('ANTIGRAVITY_FALLBACK_USER') or os.environ.get('GOOGLE_FALLBACK_EMAIL') or 'joseph.zacharie@gmail.com'
+primary_u = os.environ.get('ANTIGRAVITY_USER') or os.environ.get('GOOGLE_EMAIL') or 'ai1@zacharie.org'
+fallback_u = os.environ.get('ANTIGRAVITY_FALLBACK_USER') or os.environ.get('GOOGLE_FALLBACK_EMAIL') or 'ai2@zacharie.org'
 pwd = os.environ.get('ANTIGRAVITY_PASSWORD') or os.environ.get('GOOGLE_PASSWORD')
 fallback_pwd = os.environ.get('ANTIGRAVITY_FALLBACK_PASSWORD') or os.environ.get('GOOGLE_FALLBACK_PASSWORD') or pwd
 
@@ -1737,8 +1737,8 @@ echo "[$TS_RUN] [BOOTSTRAP_PERF] ⏱️ Bootstrap terminé en ${BOOTSTRAP_DURATI
 if [ "$AGENT_ENGINE" = "antigravity" ] || [ "$AGENT_ENGINE" = "agy" ] || [ "$AGENT_ENGINE" = "google" ] || echo "${AGENT_NAME:-}" | grep -qiE "antigravity|google"; then
   echo "[$TS_RUN] [AGENT_EXEC] Execution d'Antigravity CLI (agy)..."
   cd "$HOME/workspace"
-  PRIMARY_ACC="${ANTIGRAVITY_USER:-joseph.zacharie.ai3@gmail.com}"
-  FALLBACK_ACC="${ANTIGRAVITY_FALLBACK_USER:-joseph.zacharie@gmail.com}"
+  PRIMARY_ACC="${ANTIGRAVITY_USER:-ai1@zacharie.org}"
+  FALLBACK_ACC="${ANTIGRAVITY_FALLBACK_USER:-ai2@zacharie.org}"
   export GEMINI_API_KEY="${GEMINI_API_KEY:-}"
 
   apply_agy_account() {
@@ -2031,7 +2031,7 @@ poll_once()
   }
 
   TMP_LOG="/tmp/agy_run.log"
-  DEFAULT_BACKUP_CSV="joseph.zacharie@gmail.com,ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org"
+  DEFAULT_BACKUP_CSV="ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org,joseph.zacharie.ai3@gmail.com"
   ALL_CANDIDATES="$PRIMARY_ACC,$FALLBACK_ACC,${ANTIGRAVITY_BACKUP_ACCOUNTS:-${ANTIGRAVITY_ACCOUNTS:-$DEFAULT_BACKUP_CSV}}"
   TRIED_ACCS=","
   EXIT_CODE=1
