@@ -295,6 +295,33 @@ pub async fn discover_all_agents(
     Ok(count)
 }
 
+/// Build an OpenCode provider entry for the local Ollama endpoint (`192.168.0.58:11434/v1`).
+fn build_ollama_provider(model_id: &str) -> serde_json::Value {
+    let ollama_key = std::env::var("OLLAMA_API_KEY").unwrap_or_else(|_| "ollama".to_string());
+    let ollama_url = std::env::var("OLLAMA_BASE_URL")
+        .unwrap_or_else(|_| "http://192.168.0.58:11434/v1".to_string());
+
+    json!({
+        "name": "Ollama",
+        "npm": "@ai-sdk/openai-compatible",
+        "options": {
+            "baseURL": ollama_url,
+            "apiKey": ollama_key,
+            "timeout": 300000,
+            "headerTimeout": 300000,
+            "chunkTimeout": 300000
+        },
+        "models": {
+            model_id: {
+                "id": model_id,
+                "name": model_id,
+                "tool_call": true,
+                "temperature": true
+            }
+        }
+    })
+}
+
 /// Build an OpenCode provider entry for the local Lemonade / llama-cpp endpoint.
 fn build_llama_cpp_provider(model_id: &str) -> serde_json::Value {
     let llama_key = std::env::var("LLAMA_API_KEY").unwrap_or_else(|_| "sk-local".to_string());
@@ -930,6 +957,13 @@ async fn spawn_agent_job_internal(
             opencode_config["model"] = json!(format!("llama-cpp/{}", model_id));
             opencode_config["provider"] = json!({
                 "llama-cpp": build_llama_cpp_provider(model_id)
+            });
+        } else if model.starts_with("ollama/") {
+            let model_id = model.trim_start_matches("ollama/");
+
+            opencode_config["model"] = json!(format!("ollama/{}", model_id));
+            opencode_config["provider"] = json!({
+                "ollama": build_ollama_provider(model_id)
             });
         }
 
@@ -5584,5 +5618,18 @@ Mission terminée avec succès.
         assert!(known_hosts.contains("github.com ssh-ed25519 "));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_ollama_provider_defaults() {
+        let p = build_ollama_provider("qwen4:35b-a3b");
+        assert_eq!(p["name"], "Ollama");
+        assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(p["models"]["qwen4:35b-a3b"]["id"], "qwen4:35b-a3b");
+        assert_eq!(p["models"]["qwen4:35b-a3b"]["tool_call"], true);
+        assert!(p["options"]["baseURL"]
+            .as_str()
+            .unwrap()
+            .ends_with("/v1"));
     }
 }
