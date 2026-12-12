@@ -5627,9 +5627,6 @@ Mission terminée avec succès.
         assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(p["models"]["qwen4:35b-a3b"]["id"], "qwen4:35b-a3b");
         assert_eq!(p["models"]["qwen4:35b-a3b"]["tool_call"], true);
-        assert!(p["options"]["baseURL"]
-            .as_str()
-            .unwrap()
-            .ends_with("/v1"));
+        assert!(p["options"]["baseURL"].as_str().unwrap().ends_with("/v1"));
     }
 }
