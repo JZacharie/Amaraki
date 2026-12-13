@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   anti-simplification:
-    runs-on: ubuntu-latest
+    runs-on: amaraki-runner
     steps:
       - uses: actions/checkout@v4
         with:
