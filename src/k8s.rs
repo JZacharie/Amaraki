@@ -557,6 +557,89 @@ for r in repos:
         print(f'==> Auto-push ignoré pour [{name}] (géré explicitement via branches/PR par {agent_name})')
         continue
 
+    # 0. Compaction hiérarchique L1 -> L2 automatique pour la mémoire Wiki
+    if is_wiki:
+        try:
+            import re
+            from datetime import datetime, timezone, timedelta
+            mem_path = os.path.join(target_dir, f'agents/{agent_name}/memory.md')
+            episodes_dir = os.path.join(target_dir, f'agents/{agent_name}/episodes')
+            if os.path.exists(mem_path):
+                with open(mem_path, 'r', encoding='utf-8') as f_m:
+                    raw_mem = f_m.read()
+                before_bytes = len(raw_mem.encode('utf-8'))
+                lines = raw_mem.splitlines()
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).date()
+                date_re = re.compile(r'\b(20\d{2}-\d{2}-\d{2})\b')
+                invariant_kw = ('règle', 'regle', 'invariante', 'piège', 'piege', 'convention', 'pattern', 'index')
+
+                kept_lines = []
+                archived_by_month = {}
+                seen_bullets = set()
+                current_section = ''
+                over_budget = before_bytes > 4096 or len(lines) > 80
+
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped.startswith('## '):
+                        current_section = stripped[3:].strip().lower()
+                        kept_lines.append(line)
+                        continue
+                    is_bullet = stripped.startswith('- ') or stripped.startswith('* ')
+                    if is_bullet:
+                        norm = re.sub(r'\s+', ' ', stripped).lower()
+                        if norm in seen_bullets:
+                            continue
+                        seen_bullets.add(norm)
+
+                    is_invariant_sec = any(k in current_section for k in invariant_kw)
+                    m_date = date_re.search(line)
+                    should_archive = False
+                    month_key = datetime.now(timezone.utc).strftime('%Y-%m')
+                    if m_date and not is_invariant_sec:
+                        try:
+                            d_val = datetime.strptime(m_date.group(1), '%Y-%m-%d').date()
+                            if d_val < cutoff:
+                                should_archive = True
+                                month_key = m_date.group(1)[:7]
+                        except ValueError:
+                            pass
+                    elif over_budget and is_bullet and not is_invariant_sec and current_section:
+                        should_archive = True
+
+                    if should_archive:
+                        archived_by_month.setdefault(month_key, []).append(line)
+                    else:
+                        kept_lines.append(line)
+
+                archived_count = sum(len(v) for v in archived_by_month.values())
+                if archived_count > 0:
+                    os.makedirs(episodes_dir, exist_ok=True)
+                    for m_key, m_lines in archived_by_month.items():
+                        ep_path = os.path.join(episodes_dir, f'{m_key}.md')
+                        existing_ep = ''
+                        if os.path.exists(ep_path):
+                            with open(ep_path, 'r', encoding='utf-8') as f_ep:
+                                existing_ep = f_ep.read()
+                        else:
+                            existing_ep = f'# L2 Episodic Archive — {agent_name} ({m_key})\n\n'
+                        existing_set = set(existing_ep.splitlines())
+                        new_ep_lines = [l for l in m_lines if l not in existing_set]
+                        if new_ep_lines:
+                            with open(ep_path, 'w', encoding='utf-8') as f_ep:
+                                if existing_ep and not existing_ep.endswith('\n'):
+                                    existing_ep += '\n'
+                                f_ep.write(existing_ep + '\n'.join(new_ep_lines) + '\n')
+
+                new_mem = '\n'.join(kept_lines).rstrip() + '\n'
+                if new_mem != raw_mem:
+                    with open(mem_path, 'w', encoding='utf-8') as f_m:
+                        f_m.write(new_mem)
+                    after_bytes = len(new_mem.encode('utf-8'))
+                    print(f'[MEMORY_COMPACT] 🗜️ {agent_name}/memory.md: {before_bytes}B -> {after_bytes}B ({archived_count} entrées archivées vers episodes/)')
+        except Exception as e_cmp:
+            print(f'⚠️ Avertissement compaction mémoire L1->L2 ({agent_name}): {e_cmp}')
+
     head_res = subprocess.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=target_dir, capture_output=True, text=True)
     current_branch = head_res.stdout.strip()
     if current_branch and current_branch != branch and not is_wiki:
@@ -1649,18 +1732,29 @@ def sync_repo(r):
             if os.path.exists(p_file):
                 logs.append(f'  [DOC] Document de capacités trouvé : {p_file}')
 
-        # 3. Standardisation arborescence Wiki pour la mémoire persistante d agent
+        # 3. Standardisation arborescence Wiki (Mémoire Hiérarchique L1/L2/L3)
         if 'wiki' in rel_path.lower() or 'memory' in rel_path.lower():
-            for sub in [f'agents/{agent_name}', 'playbooks', 'knowledge']:
+            for sub in [f'agents/{agent_name}', f'agents/{agent_name}/episodes', 'playbooks', 'knowledge']:
                 os.makedirs(os.path.join(target_dir, sub), exist_ok=True)
             index_path = os.path.join(target_dir, 'index.md')
             if not os.path.exists(index_path):
                 with open(index_path, 'w', encoding='utf-8') as f_idx:
-                    f_idx.write('# Section 9 Agent Wiki\n\nWiki centralise de la memoire des agents Amaraki.\n')
+                    f_idx.write('# Section 9 Agent Wiki\n\nWiki centralise de la memoire des agents Amaraki (architecture L1/L2/L3).\n')
             agent_mem = os.path.join(target_dir, f'agents/{agent_name}/memory.md')
             if not os.path.exists(agent_mem):
                 with open(agent_mem, 'w', encoding='utf-8') as f_mem:
-                    f_mem.write(f'# Memoire de l agent {agent_name}\n\nHistorique, preferences et apprentissages continus.\n')
+                    f_mem.write(
+                        f'# L1 Core Memory — {agent_name}\n\n'
+                        '## Règles Invariantes & Pièges\n'
+                        '<!-- Règles critiques permanentes (préservées lors de la compaction) -->\n\n'
+                        '## Conventions & Patterns\n'
+                        '<!-- Conventions validées, commandes fiables, choix d architecture -->\n\n'
+                        '## État Actif & Suivi\n'
+                        '<!-- Contexte court-terme (< 7 jours) ; archivé automatiquement dans episodes/ -->\n\n'
+                        '## Index L2 / L3\n'
+                        '- Épisodes archivés : `episodes/`\n'
+                        '- Connaissances partagées : `../../knowledge/`\n'
+                    )
     return '\n'.join(logs)
 
 valid_repos = [r for r in repos if r.get('url')]
@@ -1756,6 +1850,14 @@ if not prompt and os.path.exists('/etc/agent/prompt.txt'):
     except Exception:
         pass
 if prompt:
+    hygiene_marker = '## Protocole Mémoire & Sobriété Tokens (Section 9)'
+    if hygiene_marker not in prompt:
+        prompt = prompt.rstrip() + '\n\n' + (
+            f'{hygiene_marker}\n'
+            '- **Mémoire hiérarchique L1/L2/L3** : `~/workspace/wiki/agents/<agent>/memory.md` (L1 ≤ 4 Ko) ne contient que les règles invariantes, conventions et état < 7 jours. Les logs datés > 7 jours sont archivés dans `episodes/` (L2) ; le savoir transverse va dans `knowledge/` et Mnemosyne RAG (L3).\n'
+            '- **Sobriété Tokens & Prompt Cache** : privilégie `codebase-memory-mcp` / `graphify` / `rg` avant toute lecture de fichier ; lis par plages ciblées (< 150 lignes) ; borne les sorties de tests/logs (`--quiet`, `tail -n 60`) ; charge les `SKILL.md` uniquement par progressive disclosure.\n'
+            '- **Évolution Qualité (Reflexion)** : après tout échec de test/lint/QA ou retour de PR, consigne 1 ligne cause racine + règle préventive dans `## Règles Invariantes & Pièges`.\n'
+        )
     ws = os.path.expanduser('~/workspace')
     os.makedirs(ws, exist_ok=True)
     for fn in ['AGENTS.md', 'GEMINI.md']:
@@ -2065,7 +2167,7 @@ poll_once()
   }
 
   TMP_LOG="/tmp/agy_run.log"
-  DEFAULT_BACKUP_CSV="ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org,joseph.zacharie.ai3@gmail.com"
+  DEFAULT_BACKUP_CSV="ai1@zacharie.org,ai2@zacharie.org,ai3@zacharie.org,ai4@zacharie.org,ai5@zacharie.org,ai6@zacharie.org,ai7@zacharie.org,joseph.zacharie.ai3@gmail.com,alice.zachaire.lapirate@gmail.com"
   ALL_CANDIDATES="$PRIMARY_ACC,$FALLBACK_ACC,${ANTIGRAVITY_BACKUP_ACCOUNTS:-${ANTIGRAVITY_ACCOUNTS:-$DEFAULT_BACKUP_CSV}}"
   TRIED_ACCS=","
   EXIT_CODE=1
@@ -4928,6 +5030,12 @@ Erreur réseau lors de l'appel MCP.\n\
         let script = build_agent_bootstrap_script();
         assert!(script.contains("ai1@zacharie.org"));
         assert!(script.contains("ai7@zacharie.org"));
+        assert!(script.contains("joseph.zacharie.ai3@gmail.com"));
+        assert!(!script.contains("joseph.zacharie@gmail.com"));
+        assert!(
+            script.find("ai1@zacharie.org").unwrap()
+                < script.find("joseph.zacharie.ai3@gmail.com").unwrap()
+        );
         assert!(script.contains("agy', 'usage', '--json'") || script.contains("agy usage --json"));
         assert!(script.contains("resolve_agy_model_for_account"));
         assert!(script.contains("find_sonnet_model"));
@@ -5621,12 +5729,145 @@ Mission terminée avec succès.
     }
 
     #[test]
+    fn test_git_push_check_compacts_bloated_l1_memory_preserving_invariants() {
+        use std::process::Command;
+        let python_bin = ["python3", "python"].into_iter().find(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .output()
+                .map(|o| {
+                    o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Python 3")
+                })
+                .unwrap_or(false)
+        });
+        let Some(python_bin) = python_bin else {
+            return;
+        };
+        let base =
+            std::env::temp_dir().join(format!("amaraki_mem_compact_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bare_repo = base.join("bare.git");
+        let home = base.join("home");
+        let ws = home.join("workspace");
+        let wiki_clone = ws.join("wiki");
+        std::fs::create_dir_all(&bare_repo).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let run = |cmd: &mut Command| {
+            let out = cmd.output().expect("command failed");
+            assert!(
+                out.status.success(),
+                "Command failed: {:?}\nstdout: {}\nstderr: {}",
+                cmd,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&bare_repo));
+        run(Command::new("git")
+            .args(["clone"])
+            .arg(&bare_repo)
+            .arg(&wiki_clone));
+        run(Command::new("git").current_dir(&wiki_clone).args([
+            "config",
+            "user.email",
+            "ci@test.local",
+        ]));
+        run(Command::new("git")
+            .current_dir(&wiki_clone)
+            .args(["config", "user.name", "CI"]));
+
+        let agent_dir = wiki_clone.join("agents/agent-issue-delivery");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let mem_path = agent_dir.join("memory.md");
+
+        let mut content = String::from(
+            "# L1 Core Memory — agent-issue-delivery\n\n\
+             ## Règles Invariantes & Pièges\n\
+             - Toujours nettoyer amaraki-qa après validation.\n\
+             - Toujours nettoyer amaraki-qa après validation.\n\n\
+             ## État Actif & Suivi\n",
+        );
+        for i in 0..95 {
+            content.push_str(&format!(
+                "- 2025-01-10: Issue #{} traitée, logs QA vérifiés et ressources supprimées avec succès.\n",
+                i
+            ));
+        }
+        content.push_str("- 2099-12-31: Tâche future active à conserver en L1.\n");
+        std::fs::write(&mem_path, &content).unwrap();
+        let before_len = std::fs::metadata(&mem_path).unwrap().len();
+        assert!(before_len > 4096);
+
+        let repos_json = serde_json::json!([{
+            "name": "wiki",
+            "url": bare_repo.to_string_lossy().to_string(),
+            "branch": "main",
+            "path": "wiki",
+            "writable": true
+        }])
+        .to_string();
+
+        let py_out = Command::new(python_bin)
+            .args(["-c", GIT_PUSH_CHECK_PYTHON])
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("AGENT_GIT_REPOS", &repos_json)
+            .env("AGENT_NAME", "agent-issue-delivery")
+            .env("AMARAKI_JOB_ID", "job-compact-1")
+            .output()
+            .expect("python3 failed");
+        let stdout = String::from_utf8_lossy(&py_out.stdout);
+        assert!(py_out.status.success(), "Compactor failed: {}", stdout);
+        assert!(
+            stdout.contains("[MEMORY_COMPACT]"),
+            "Expected [MEMORY_COMPACT] log: {}",
+            stdout
+        );
+
+        let compacted = std::fs::read_to_string(&mem_path).unwrap();
+        assert!(
+            compacted.len() < 4096,
+            "L1 memory should be compacted below 4096B, got {}B",
+            compacted.len()
+        );
+        assert_eq!(
+            compacted
+                .matches("Toujours nettoyer amaraki-qa après validation.")
+                .count(),
+            1,
+            "Invariant rule must be preserved and deduplicated"
+        );
+        assert!(
+            compacted.contains("2099-12-31: Tâche future active"),
+            "Recent/active entry should remain in L1"
+        );
+
+        let episode_file = agent_dir.join("episodes/2025-01.md");
+        assert!(
+            episode_file.exists(),
+            "L2 episode archive should be created"
+        );
+        let ep_content = std::fs::read_to_string(&episode_file).unwrap();
+        assert!(ep_content.contains("Issue #0 traitée"));
+        assert!(ep_content.contains("Issue #94 traitée"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn test_build_ollama_provider_defaults() {
         let p = build_ollama_provider("qwen4:35b-a3b");
         assert_eq!(p["name"], "Ollama");
         assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(p["models"]["qwen4:35b-a3b"]["id"], "qwen4:35b-a3b");
         assert_eq!(p["models"]["qwen4:35b-a3b"]["tool_call"], true);
-        assert!(p["options"]["baseURL"].as_str().unwrap().ends_with("/v1"));
+        assert!(p["options"]["baseURL"]
+            .as_str()
+            .unwrap()
+            .ends_with("/v1"));
     }
 }
