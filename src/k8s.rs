@@ -5,7 +5,7 @@ use kube::api::{ListParams, LogParams};
 use kube::Api;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{info, warn, Instrument};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentGitRepo {
@@ -723,6 +723,7 @@ pub struct HandoffMetadata {
     pub handoff_depth: u8,
     pub max_depth: u8,
     pub visited_agents: Vec<String>,
+    pub traceparent: Option<String>,
 }
 
 /// Builds bounded handoff environment variables for K8s agent Jobs, replacing the global
@@ -1262,23 +1263,33 @@ async fn spawn_agent_job_internal(
 
     let resources_spec = build_agent_resources(maybe_config.as_ref());
 
-    // Inject traceparent & prompt_hash for end-to-end AI-DLC audit correlation
-    let traceparent = crate::mnemosyne::current_or_new_traceparent();
-    let prompt_hash = crate::mnemosyne::compute_prompt_hash(prompt);
-    if !env_list
-        .iter()
-        .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("TRACEPARENT"))
-    {
-        env_list.push(json!({ "name": "TRACEPARENT", "value": traceparent }));
-    }
-
     let effective_issue = issue_context
         .cloned()
         .or_else(|| crate::metrics::extract_issue_context(None, prompt));
+
+    let job_span = tracing::info_span!(
+        "amaraki.k8s.job.spawn",
+        job_id = %job_id,
+        agent = %agent_name,
+        workflow_id = tracing::field::Empty
+    );
+    if let Some(h) = handoff {
+        job_span.record("workflow_id", h.workflow_id.as_str());
+        crate::otel::attach_parent_traceparent(&job_span, h.traceparent.as_deref());
+    }
+    let active_span_tp = crate::otel::span_traceparent(&job_span);
+
+    // Inject traceparent, OTel runner config & prompt_hash for end-to-end AI-DLC audit correlation
+    let prompt_hash = crate::mnemosyne::compute_prompt_hash(prompt);
     let mut job_annotations = serde_json::Map::new();
-    job_annotations.insert(
-        "amaraki.section9/traceparent".to_string(),
-        json!(traceparent),
+    let _traceparent = inject_otel_env_and_annotations(
+        &mut env_list,
+        &mut job_annotations,
+        &job_id,
+        agent_name,
+        handoff,
+        effective_issue.as_ref(),
+        active_span_tp.as_deref(),
     );
     job_annotations.insert(
         "amaraki.section9/prompt-hash".to_string(),
@@ -1356,23 +1367,80 @@ async fn spawn_agent_job_internal(
     }))
     .unwrap();
 
-    jobs.create(&Default::default(), &job_manifest).await?;
-    info!(
-        "[ACTION] 🚀 Pilotage K8s: Job '{}' créé avec succès pour l'agent '{}' (modèle: '{}', namespace: '{}', canal: '{}')",
-        job_id, agent_name, model, ns, channel
-    );
+    async {
+        jobs.create(&Default::default(), &job_manifest).await?;
+        info!(
+            "[ACTION] 🚀 Pilotage K8s: Job '{}' créé avec succès pour l'agent '{}' (modèle: '{}', namespace: '{}', canal: '{}')",
+            job_id, agent_name, model, ns, channel
+        );
 
-    // Record spawn in metrics store
-    metrics
-        .record_agent_spawn(&job_id, agent_name, &model, channel, prompt)
-        .await;
-    if effective_issue.is_some() {
+        // Record spawn in metrics store
         metrics
-            .set_execution_context(&job_id, effective_issue, None)
+            .record_agent_spawn(&job_id, agent_name, &model, channel, prompt)
             .await;
+        if effective_issue.is_some() {
+            metrics
+                .set_execution_context(&job_id, effective_issue, None)
+                .await;
+        }
+
+        Ok(job_id)
+    }
+    .instrument(job_span)
+    .await
+}
+
+/// Injects W3C `TRACEPARENT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_RESOURCE_ATTRIBUTES`,
+/// and K8s Job annotations so agent runner Pods emit child spans correlated with Amaraki.
+pub fn inject_otel_env_and_annotations(
+    env_list: &mut Vec<serde_json::Value>,
+    job_annotations: &mut serde_json::Map<String, serde_json::Value>,
+    job_id: &str,
+    agent_name: &str,
+    handoff: Option<&HandoffMetadata>,
+    issue_context: Option<&crate::metrics::IssueContext>,
+    active_span_traceparent: Option<&str>,
+) -> String {
+    let parent_tp = handoff.and_then(|h| h.traceparent.as_deref());
+    let traceparent = active_span_traceparent
+        .and_then(crate::otel::parse_traceparent)
+        .map(|sc| crate::otel::format_span_context(&sc))
+        .unwrap_or_else(|| crate::otel::derive_child_traceparent(parent_tp));
+
+    let has_env = |list: &[serde_json::Value], key: &str| -> bool {
+        list.iter()
+            .any(|e| e.get("name").and_then(|n| n.as_str()) == Some(key))
+    };
+
+    if !has_env(env_list, "TRACEPARENT") {
+        env_list.push(json!({ "name": "TRACEPARENT", "value": traceparent }));
+    }
+    if !has_env(env_list, "OTEL_EXPORTER_OTLP_ENDPOINT") {
+        env_list.push(json!({
+            "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "value": crate::otel::resolve_otlp_endpoint()
+        }));
+    }
+    if !has_env(env_list, "OTEL_RESOURCE_ATTRIBUTES") {
+        let attrs = crate::otel::build_otel_resource_attributes(
+            job_id,
+            agent_name,
+            handoff.map(|h| h.workflow_id.as_str()),
+            issue_context.and_then(|i| i.repo.as_deref()),
+            issue_context.and_then(|i| i.number),
+        );
+        env_list.push(json!({ "name": "OTEL_RESOURCE_ATTRIBUTES", "value": attrs }));
     }
 
-    Ok(job_id)
+    job_annotations.insert(
+        "amaraki.section9/traceparent".to_string(),
+        json!(traceparent),
+    );
+    if let Some(trace_id) = crate::otel::extract_trace_id(&traceparent) {
+        job_annotations.insert("amaraki.section9/trace-id".to_string(), json!(trace_id));
+    }
+
+    traceparent
 }
 
 /// Construit les `resources.requests` / `resources.limits` K8s d'un Job agent
@@ -4948,6 +5016,7 @@ Erreur réseau lors de l'appel MCP.\n\
                 "architect-inception".to_string(),
                 "builder-construction".to_string(),
             ],
+            traceparent: None,
         };
         let envs_mid = build_handoff_env_vars(Some(&meta_mid));
         assert_eq!(find_val(&envs_mid, "AMARAKI_WORKFLOW_ID"), "wf-abc123");
@@ -4968,10 +5037,104 @@ Erreur réseau lors de l'appel MCP.\n\
                 "builder-construction".to_string(),
                 "verifier-operations".to_string(),
             ],
+            traceparent: None,
         };
         let envs_limit = build_handoff_env_vars(Some(&meta_limit));
         assert_eq!(find_val(&envs_limit, "ALLOW_BOUNDED_HANDOFF"), "false");
         assert_eq!(find_val(&envs_limit, "PREVENT_AGENT_RECURSION"), "true");
+    }
+
+    #[test]
+    fn test_inject_otel_env_and_annotations_propagates_parent_trace_id() {
+        let parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let handoff = HandoffMetadata {
+            workflow_id: "wf-otel-72".to_string(),
+            handoff_depth: 1,
+            max_depth: 3,
+            visited_agents: vec!["po".to_string()],
+            traceparent: Some(parent_tp.to_string()),
+        };
+        let issue = crate::metrics::IssueContext {
+            repo: Some("JZacharie/Amaraki".to_string()),
+            number: Some(72),
+            url: None,
+            title: None,
+            source: None,
+        };
+        let mut env_list = Vec::new();
+        let mut annotations = serde_json::Map::new();
+
+        let tp = inject_otel_env_and_annotations(
+            &mut env_list,
+            &mut annotations,
+            "opencode-72",
+            "opencode",
+            Some(&handoff),
+            Some(&issue),
+            None,
+        );
+
+        assert_ne!(tp, parent_tp);
+        assert_eq!(
+            crate::otel::extract_trace_id(&tp).as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+        let find_env = |key: &str| -> String {
+            env_list
+                .iter()
+                .find(|e| e.get("name").and_then(|n| n.as_str()) == Some(key))
+                .and_then(|e| e.get("value").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(find_env("TRACEPARENT"), tp);
+        assert!(!find_env("OTEL_EXPORTER_OTLP_ENDPOINT").is_empty());
+        let attrs = find_env("OTEL_RESOURCE_ATTRIBUTES");
+        assert!(attrs.contains("amaraki.job_id=opencode-72"));
+        assert!(attrs.contains("amaraki.agent=opencode"));
+        assert!(attrs.contains("amaraki.workflow_id=wf-otel-72"));
+        assert!(attrs.contains("issue.repo=JZacharie/Amaraki"));
+        assert!(attrs.contains("issue.number=72"));
+        assert_eq!(
+            annotations
+                .get("amaraki.section9/traceparent")
+                .and_then(|v| v.as_str()),
+            Some(tp.as_str())
+        );
+        assert_eq!(
+            annotations
+                .get("amaraki.section9/trace-id")
+                .and_then(|v| v.as_str()),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+    }
+
+    #[test]
+    fn test_inject_otel_env_respects_active_span_and_existing_env() {
+        let active_tp = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+        let mut env_list = vec![json!({ "name": "TRACEPARENT", "value": "custom-tp" })];
+        let mut annotations = serde_json::Map::new();
+
+        let tp = inject_otel_env_and_annotations(
+            &mut env_list,
+            &mut annotations,
+            "agy-99",
+            "agy",
+            None,
+            None,
+            Some(active_tp),
+        );
+
+        assert_eq!(tp, active_tp);
+        let traceparent_entries: Vec<_> = env_list
+            .iter()
+            .filter(|e| e.get("name").and_then(|n| n.as_str()) == Some("TRACEPARENT"))
+            .collect();
+        assert_eq!(traceparent_entries.len(), 1);
+        assert_eq!(
+            traceparent_entries[0].get("value").and_then(|v| v.as_str()),
+            Some("custom-tp")
+        );
     }
 
     #[test]

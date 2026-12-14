@@ -1,5 +1,4 @@
 use crate::gatekeeper::GatekeeperStore;
-use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -18,22 +17,10 @@ pub fn compute_prompt_hash(prompt: &str) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-/// Returns the active W3C `traceparent` from OpenTelemetry context if valid,
+/// Returns the active W3C `traceparent` from OpenTelemetry/tracing context if valid,
 /// or generates a fresh W3C `00-<trace_id>-<span_id>-01` traceparent.
 pub fn current_or_new_traceparent() -> String {
-    let ctx = opentelemetry::Context::current();
-    let span = ctx.span();
-    let sc = span.span_context();
-    if sc.is_valid() {
-        return format!("00-{}-{}-01", sc.trace_id(), sc.span_id());
-    }
-    let trace_bytes = *uuid::Uuid::new_v4().as_bytes();
-    let span_uuid = *uuid::Uuid::new_v4().as_bytes();
-    format!(
-        "00-{}-{}-01",
-        hex::encode(trace_bytes),
-        hex::encode(&span_uuid[..8])
-    )
+    crate::otel::current_or_new_traceparent()
 }
 
 /// Maps Amaraki lifecycle phases onto Mnemosyne's strict `aidlc_audit_trail.phase` enum

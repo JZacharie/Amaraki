@@ -215,6 +215,8 @@ pub struct Workflow {
     pub handoff_depth: u8,
     #[serde(default = "default_max_handoff_depth")]
     pub max_depth: u8,
+    #[serde(default)]
+    pub traceparent: Option<String>,
     pub state_markdown: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -255,6 +257,9 @@ impl Workflow {
             "- **Handoff Depth**: `{}/{}`\n",
             self.handoff_depth, self.max_depth
         ));
+        if let Some(ref tp) = self.traceparent {
+            out.push_str(&format!("- **Traceparent**: `{}`\n", tp));
+        }
         out.push_str(&format!(
             "- **Updated At**: `{}`\n\n",
             self.updated_at.to_rfc3339()
@@ -508,6 +513,8 @@ pub struct CreateWorkflowInput {
     pub sensitivity_level: String,
     pub action_summary: String,
     pub custom_bolts: Option<Vec<(String, String, WorkflowPhase)>>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -648,6 +655,20 @@ impl WorkflowStore {
     pub async fn create_workflow(&self, input: CreateWorkflowInput) -> Workflow {
         let now = Utc::now();
         let id = format!("wf-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let root_traceparent = input
+            .traceparent
+            .as_deref()
+            .and_then(crate::otel::parse_traceparent)
+            .map(|sc| crate::otel::format_span_context(&sc))
+            .unwrap_or_else(crate::otel::current_or_new_traceparent);
+        let wf_span = tracing::info_span!(
+            "amaraki.workflow.created",
+            workflow_id = %id,
+            agent_name = %input.agent_name,
+            traceparent = %root_traceparent
+        );
+        crate::otel::attach_parent_traceparent(&wf_span, Some(&root_traceparent));
+        let _wf_guard = wf_span.enter();
 
         let mut bolts = match input.custom_bolts {
             Some(custom) if !custom.is_empty() => custom
@@ -742,6 +763,7 @@ impl WorkflowStore {
             handoff_history: Vec::new(),
             handoff_depth: 0,
             max_depth: DEFAULT_MAX_HANDOFF_DEPTH,
+            traceparent: Some(root_traceparent),
             state_markdown: String::new(),
             created_at: now,
             updated_at: now,
@@ -1222,6 +1244,7 @@ mod tests {
                 sensitivity_level: "high".to_string(),
                 action_summary: "déploiement production".to_string(),
                 custom_bolts: None,
+                traceparent: None,
             })
             .await;
 
@@ -1269,6 +1292,7 @@ mod tests {
                 sensitivity_level: "internal".to_string(),
                 action_summary: "résumé emails".to_string(),
                 custom_bolts: None,
+                traceparent: None,
             })
             .await;
 
@@ -1289,6 +1313,65 @@ mod tests {
             .unwrap();
         assert_eq!(wf.phase, WorkflowPhase::Operations);
         assert_eq!(wf.status, WorkflowStatus::AwaitingHitl);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_workflow_traceparent_generated_and_preserved_across_handoffs() {
+        let path = temp_state_path("traceparent-handoff");
+        let store = WorkflowStore::with_state_path(path.clone(), None);
+        let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+        let wf = store
+            .create_workflow(CreateWorkflowInput {
+                session_key: "C123:1700.3".to_string(),
+                channel: "C123".to_string(),
+                thread_ts: "1700.3".to_string(),
+                user: Some("U_JOE".to_string()),
+                agent_name: "po-agent".to_string(),
+                instruction: "Triage issue #72".to_string(),
+                sensitivity_level: "internal".to_string(),
+                action_summary: "triage".to_string(),
+                custom_bolts: None,
+                traceparent: Some(incoming_tp.to_string()),
+            })
+            .await;
+
+        assert_eq!(wf.traceparent.as_deref(), Some(incoming_tp));
+        assert!(wf.state_markdown.contains(incoming_tp));
+
+        // Handoff to dev agent in Construction
+        let wf = store
+            .handoff(
+                &wf.id,
+                HandoffInput {
+                    to_agent: "dev-agent".to_string(),
+                    to_phase: WorkflowPhase::Construction,
+                    reason: "PO triage done".to_string(),
+                    human_validated: false,
+                    context_update: None,
+                },
+            )
+            .await
+            .expect("handoff should succeed");
+        assert_eq!(wf.traceparent.as_deref(), Some(incoming_tp));
+
+        // Handoff to review agent in Verification
+        let wf = store
+            .handoff(
+                &wf.id,
+                HandoffInput {
+                    to_agent: "review-agent".to_string(),
+                    to_phase: WorkflowPhase::Verification,
+                    reason: "Dev done".to_string(),
+                    human_validated: false,
+                    context_update: None,
+                },
+            )
+            .await
+            .expect("second handoff should succeed");
+        assert_eq!(wf.traceparent.as_deref(), Some(incoming_tp));
 
         let _ = std::fs::remove_file(&path);
     }

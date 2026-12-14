@@ -650,6 +650,7 @@ async fn evaluate_and_create_workflow(
             sensitivity_level: selection.sensitivity_level.clone(),
             action_summary: selection.action_summary.clone(),
             custom_bolts: None,
+            traceparent: crate::otel::current_traceparent(),
         })
         .await;
     state
@@ -993,6 +994,7 @@ async fn process_agent_request(
                     handoff_depth: wf.handoff_depth,
                     max_depth: wf.max_depth,
                     visited_agents: wf.visited_agents(),
+                    traceparent: wf.traceparent.clone(),
                 })
         } else {
             None
