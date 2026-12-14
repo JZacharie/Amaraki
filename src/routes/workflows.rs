@@ -9,14 +9,14 @@ use crate::workflow::{
 };
 use axum::{
     extract::{Path, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, Instrument};
 
 #[derive(Clone)]
 pub struct WorkflowApiState {
@@ -43,6 +43,8 @@ pub struct CreateWorkflowRequest {
     pub user: Option<String>,
     #[serde(default)]
     pub bolts: Option<Vec<CreateBoltInput>>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +149,7 @@ pub async fn get_workflow_state_md_handler(
 
 pub async fn create_workflow_handler(
     State(state): State<Arc<WorkflowApiState>>,
+    headers: HeaderMap,
     Json(payload): Json<CreateWorkflowRequest>,
 ) -> Response {
     let instruction = payload.instruction.trim();
@@ -200,6 +203,12 @@ pub async fn create_workflow_handler(
             .map(|b| (b.title, b.description, b.phase))
             .collect()
     });
+    let incoming_traceparent = payload
+        .traceparent
+        .as_deref()
+        .and_then(crate::otel::parse_traceparent)
+        .map(|sc| crate::otel::format_span_context(&sc))
+        .or_else(|| crate::otel::extract_traceparent_from_headers(&headers));
 
     let wf = state
         .store
@@ -213,6 +222,7 @@ pub async fn create_workflow_handler(
             sensitivity_level: selection.sensitivity_level,
             action_summary: selection.action_summary,
             custom_bolts,
+            traceparent: incoming_traceparent,
         })
         .await;
 
@@ -264,7 +274,14 @@ pub async fn resolve_gate_handler(
                         handoff_depth: wf.handoff_depth,
                         max_depth: wf.max_depth,
                         visited_agents: wf.visited_agents(),
+                        traceparent: wf.traceparent.clone(),
                     };
+                    let gate_span = tracing::info_span!(
+                        "amaraki.workflow.gate_approved",
+                        workflow_id = %wf.id,
+                        agent_name = %wf.agent_name
+                    );
+                    crate::otel::attach_parent_traceparent(&gate_span, wf.traceparent.as_deref());
                     match k8s::spawn_agent_job_with_handoff(
                         client,
                         &state.namespace,
@@ -277,6 +294,7 @@ pub async fn resolve_gate_handler(
                         Some(&wf.state_markdown),
                         Some(&handoff_meta),
                     )
+                    .instrument(gate_span)
                     .await
                     {
                         Ok(job_id) => {
@@ -370,7 +388,18 @@ pub async fn handoff_handler(
                         handoff_depth: wf.handoff_depth,
                         max_depth: wf.max_depth,
                         visited_agents: wf.visited_agents(),
+                        traceparent: wf.traceparent.clone(),
                     };
+                    let handoff_span = tracing::info_span!(
+                        "amaraki.workflow.handoff",
+                        workflow_id = %wf.id,
+                        agent_name = %wf.agent_name,
+                        handoff_depth = wf.handoff_depth
+                    );
+                    crate::otel::attach_parent_traceparent(
+                        &handoff_span,
+                        wf.traceparent.as_deref(),
+                    );
                     match k8s::spawn_agent_job_with_handoff(
                         client,
                         &state.namespace,
@@ -383,6 +412,7 @@ pub async fn handoff_handler(
                         Some(&wf.state_markdown),
                         Some(&handoff_meta),
                     )
+                    .instrument(handoff_span)
                     .await
                     {
                         Ok(job_id) => {

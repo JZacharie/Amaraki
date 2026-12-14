@@ -9,7 +9,7 @@ use crate::slack::SlackNotifier;
 use crate::tts::GradiumTts;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -18,7 +18,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Instrument};
 
 #[derive(Clone)]
 pub struct OrchestratorApiState {
@@ -119,6 +119,7 @@ pub async fn resume_handler(State(state): State<Arc<OrchestratorApiState>>) -> i
 
 pub async fn dispatch_handler(
     State(state): State<Arc<OrchestratorApiState>>,
+    headers: HeaderMap,
     Json(payload): Json<DispatchRequest>,
 ) -> Response {
     if state.orchestrator.is_paused().await {
@@ -338,107 +339,120 @@ pub async fn dispatch_handler(
 
     state.metrics.record_request(true);
 
-    let spawn_result: Result<String, (StatusCode, String)> =
-        if let Some(ref client) = state.k8s_client {
-            match k8s::check_agent_configmap_exists(client, &state.namespace, &agent_name).await {
-                Ok(false) => Err((
-                    StatusCode::NOT_FOUND,
-                    format!(
-                        "ConfigMap de l'agent '{}' introuvable dans '{}'",
-                        agent_name, state.namespace
-                    ),
-                )),
-                Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-                Ok(true) => {
-                    match k8s::spawn_agent_job_with_issue(
-                        client,
-                        &state.namespace,
-                        &state.agent_runner_image,
-                        &agent_name,
-                        &effective_prompt,
-                        &channel,
-                        &thread_id,
-                        &state.metrics,
-                        Some(&issue_ctx),
-                    )
-                    .await
-                    {
-                        Ok(job_id) => {
-                            if let Some(cb_url) = callback_url {
-                                state.metrics.register_job_callback(&job_id, cb_url).await;
-                            }
-                            k8s::spawn_job_report_watcher(
-                                client.clone(),
-                                state.namespace.clone(),
-                                job_id.clone(),
-                                agent_name.clone(),
-                                channel,
-                                Some(thread_id),
-                                state.slack_notifier.clone(),
-                                state.gradium_tts.clone(),
-                                state.metrics.clone(),
-                            );
-                            Ok(job_id)
+    let spawn_result: Result<String, (StatusCode, String)> = if let Some(ref client) =
+        state.k8s_client
+    {
+        match k8s::check_agent_configmap_exists(client, &state.namespace, &agent_name).await {
+            Ok(false) => Err((
+                StatusCode::NOT_FOUND,
+                format!(
+                    "ConfigMap de l'agent '{}' introuvable dans '{}'",
+                    agent_name, state.namespace
+                ),
+            )),
+            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Ok(true) => {
+                let incoming_traceparent = crate::otel::extract_traceparent_from_headers(&headers);
+                let dispatch_span = tracing::info_span!(
+                    "amaraki.orchestrator.dispatch",
+                    agent_name = %agent_name,
+                    repo = %full_repo,
+                    issue_number = payload.issue_number
+                );
+                crate::otel::attach_parent_traceparent(
+                    &dispatch_span,
+                    incoming_traceparent.as_deref(),
+                );
+                match k8s::spawn_agent_job_with_issue(
+                    client,
+                    &state.namespace,
+                    &state.agent_runner_image,
+                    &agent_name,
+                    &effective_prompt,
+                    &channel,
+                    &thread_id,
+                    &state.metrics,
+                    Some(&issue_ctx),
+                )
+                .instrument(dispatch_span)
+                .await
+                {
+                    Ok(job_id) => {
+                        if let Some(cb_url) = callback_url {
+                            state.metrics.register_job_callback(&job_id, cb_url).await;
                         }
-                        Err(e) => {
-                            error!("[ORCHESTRATOR] 💥 Erreur spawn K8s job: {}", e);
-                            Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-                        }
+                        k8s::spawn_job_report_watcher(
+                            client.clone(),
+                            state.namespace.clone(),
+                            job_id.clone(),
+                            agent_name.clone(),
+                            channel,
+                            Some(thread_id),
+                            state.slack_notifier.clone(),
+                            state.gradium_tts.clone(),
+                            state.metrics.clone(),
+                        );
+                        Ok(job_id)
+                    }
+                    Err(e) => {
+                        error!("[ORCHESTRATOR] 💥 Erreur spawn K8s job: {}", e);
+                        Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
                     }
                 }
             }
-        } else {
-            let sim_id = format!(
-                "{}-sim-{}",
-                agent_name,
-                &uuid::Uuid::new_v4().to_string()[..8]
-            );
-            if let Some(cb_url) = callback_url {
-                state.metrics.register_job_callback(&sim_id, cb_url).await;
-            }
-            state
-                .metrics
-                .record_agent_spawn(
-                    &sim_id,
-                    &agent_name,
-                    "opencode/free-default-model",
-                    &channel,
-                    &effective_prompt,
+        }
+    } else {
+        let sim_id = format!(
+            "{}-sim-{}",
+            agent_name,
+            &uuid::Uuid::new_v4().to_string()[..8]
+        );
+        if let Some(cb_url) = callback_url {
+            state.metrics.register_job_callback(&sim_id, cb_url).await;
+        }
+        state
+            .metrics
+            .record_agent_spawn(
+                &sim_id,
+                &agent_name,
+                "opencode/free-default-model",
+                &channel,
+                &effective_prompt,
+            )
+            .await;
+        state
+            .metrics
+            .set_execution_context(&sim_id, Some(issue_ctx), None)
+            .await;
+
+        let metrics_clone = state.metrics.clone();
+        let sim_id_clone = sim_id.clone();
+        let agent_clone = agent_name.clone();
+        let delay = state.sim_completion_delay;
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let dur = delay.as_secs_f64();
+            let summary = format!("Mission orchestrée accomplie par {}", agent_clone);
+            metrics_clone
+                .record_agent_completion(&sim_id_clone, true, Some(dur))
+                .await;
+            metrics_clone
+                .record_agent_report(
+                    &sim_id_clone,
+                    true,
+                    summary.clone(),
+                    format!(
+                        "Rapport simulé pour {} (job {}).",
+                        agent_clone, sim_id_clone
+                    ),
                 )
                 .await;
-            state
-                .metrics
-                .set_execution_context(&sim_id, Some(issue_ctx), None)
+            metrics_clone
+                .dispatch_job_callback(&sim_id_clone, &agent_clone, true, &summary, Some(dur))
                 .await;
-
-            let metrics_clone = state.metrics.clone();
-            let sim_id_clone = sim_id.clone();
-            let agent_clone = agent_name.clone();
-            let delay = state.sim_completion_delay;
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let dur = delay.as_secs_f64();
-                let summary = format!("Mission orchestrée accomplie par {}", agent_clone);
-                metrics_clone
-                    .record_agent_completion(&sim_id_clone, true, Some(dur))
-                    .await;
-                metrics_clone
-                    .record_agent_report(
-                        &sim_id_clone,
-                        true,
-                        summary.clone(),
-                        format!(
-                            "Rapport simulé pour {} (job {}).",
-                            agent_clone, sim_id_clone
-                        ),
-                    )
-                    .await;
-                metrics_clone
-                    .dispatch_job_callback(&sim_id_clone, &agent_clone, true, &summary, Some(dur))
-                    .await;
-            });
-            Ok(sim_id)
-        };
+        });
+        Ok(sim_id)
+    };
 
     match spawn_result {
         Ok(job_id) => {

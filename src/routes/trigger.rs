@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Instrument};
 
 const DEFAULT_ESTIMATED_DURATION_SECS: u64 = 60;
 const DEFAULT_RATE_LIMIT_MAX: usize = 60;
@@ -358,6 +358,14 @@ pub async fn trigger_handler(
                 .into_response();
         }
 
+        let incoming_traceparent = crate::otel::extract_traceparent_from_headers(&headers);
+        let trigger_span = tracing::info_span!(
+            "amaraki.trigger.dispatch",
+            agent_name = %agent_name,
+            channel = %channel
+        );
+        crate::otel::attach_parent_traceparent(&trigger_span, incoming_traceparent.as_deref());
+
         match k8s::spawn_agent_job_with_issue(
             client,
             &state.namespace,
@@ -369,6 +377,7 @@ pub async fn trigger_handler(
             &state.metrics,
             issue_ctx.as_ref(),
         )
+        .instrument(trigger_span)
         .await
         {
             Ok(job_id) => {
