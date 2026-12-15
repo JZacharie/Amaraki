@@ -546,6 +546,47 @@ impl AntigravityQuotaClient {
     }
 }
 
+pub fn fallback_threshold_percent_from_env() -> f64 {
+    if let Ok(raw) = std::env::var("ANTIGRAVITY_FALLBACK_THRESHOLD_PERCENT") {
+        if let Ok(val) = raw.trim().parse::<f64>() {
+            if val.is_finite() && (0.0..=100.0).contains(&val) {
+                return val;
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("ANTIGRAVITY_FALLBACK_THRESHOLD_FRACTION") {
+        if let Ok(val) = raw.trim().parse::<f64>() {
+            if val.is_finite() && (0.0..=1.0).contains(&val) {
+                return val * 100.0;
+            }
+        }
+    }
+    85.0
+}
+
+pub fn evaluate_quota_fallback_with_threshold(
+    quota: &AntigravityQuotaResponse,
+    threshold_percent: f64,
+) -> Option<String> {
+    if !quota.can_launch {
+        return Some("all_antigravity_accounts_saturated".to_string());
+    }
+    if !quota.telemetry_available {
+        return None;
+    }
+    if let Some(ref rec_email) = quota.recommended_account {
+        if let Some(acc) = quota.accounts.iter().find(|a| &a.email == rec_email) {
+            if acc.usage_percent >= threshold_percent {
+                return Some(format!(
+                    "recommended_account_usage_{:.1}%_gte_{:.1}%",
+                    acc.usage_percent, threshold_percent
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn compute_usage_percent(used_tokens: u64, quota_tokens: u64) -> f64 {
     if quota_tokens == 0 {
         return 0.0;
