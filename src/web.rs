@@ -4477,6 +4477,7 @@ mod tests {
                     quota_24h_tokens: 20_000_000,
                     timeout: std::time::Duration::from_millis(200),
                     quota_cache_path: None,
+                    user_map: std::collections::HashMap::new(),
                 },
             )),
             memories_cache: Arc::new(crate::memories::MemoriesCache::new()),

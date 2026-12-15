@@ -65,6 +65,12 @@ pub struct AgentConfigMapData {
     #[serde(default)]
     pub engine: Option<String>,
     #[serde(default)]
+    pub fallback_engine: Option<String>,
+    #[serde(default)]
+    pub fallback_model: Option<String>,
+    #[serde(default)]
+    pub allow_fallback: Option<bool>,
+    #[serde(default)]
     pub thinking: Option<String>,
     #[serde(default, alias = "serviceAccount")]
     pub service_account: Option<String>,
@@ -222,6 +228,9 @@ pub async fn get_agent_config(
                         skills,
                         git_repos: None,
                         engine: None,
+                        fallback_engine: None,
+                        fallback_model: None,
+                        allow_fallback: None,
                         thinking: None,
                         service_account: None,
                         active_deadline_seconds: None,
@@ -838,6 +847,96 @@ pub async fn spawn_agent_job_with_issue(
     .await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineRoutingDecision {
+    pub engine: String,
+    pub model: String,
+    pub fallback_triggered: bool,
+    pub reason: Option<String>,
+}
+
+pub fn resolve_engine_routing(
+    config: Option<&AgentConfigMapData>,
+    quota: Option<&crate::quota::AntigravityQuotaResponse>,
+    threshold_percent: f64,
+    default_fallback_engine: Option<&str>,
+    default_fallback_model: Option<&str>,
+) -> EngineRoutingDecision {
+    let nominal_engine = config
+        .and_then(|cfg| cfg.engine.clone())
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| "antigravity".to_string());
+    let nominal_model = config
+        .and_then(|cfg| cfg.model.clone())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "Gemini 4 Hydrogen (Medium)".to_string());
+
+    let is_antigravity = matches!(
+        nominal_engine.to_lowercase().as_str(),
+        "antigravity" | "agy" | "google"
+    );
+
+    if !is_antigravity {
+        return EngineRoutingDecision {
+            engine: nominal_engine,
+            model: nominal_model,
+            fallback_triggered: false,
+            reason: None,
+        };
+    }
+
+    if config.and_then(|cfg| cfg.allow_fallback) == Some(false) {
+        return EngineRoutingDecision {
+            engine: nominal_engine,
+            model: nominal_model,
+            fallback_triggered: false,
+            reason: Some("fallback_disabled_by_policy".to_string()),
+        };
+    }
+
+    let fb_engine = config
+        .and_then(|cfg| cfg.fallback_engine.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            default_fallback_engine
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(target_engine) = fb_engine {
+        if let Some(q) = quota {
+            if let Some(reason) =
+                crate::quota::evaluate_quota_fallback_with_threshold(q, threshold_percent)
+            {
+                let fb_model = config
+                    .and_then(|cfg| cfg.fallback_model.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .or_else(|| {
+                        default_fallback_model
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "ollama/llama3.1".to_string());
+                return EngineRoutingDecision {
+                    engine: target_engine.to_string(),
+                    model: fb_model,
+                    fallback_triggered: true,
+                    reason: Some(reason),
+                };
+            }
+        }
+    }
+
+    EngineRoutingDecision {
+        engine: nominal_engine,
+        model: nominal_model,
+        fallback_triggered: false,
+        reason: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn spawn_agent_job_internal(
     client: &kube::Client,
@@ -862,11 +961,54 @@ async fn spawn_agent_job_internal(
         .await
         .ok()
         .flatten();
-    let model = maybe_config
+    let default_fb_engine = std::env::var("ANTIGRAVITY_AUTO_FALLBACK_ENGINE").ok();
+    let default_fb_model = std::env::var("ANTIGRAVITY_AUTO_FALLBACK_MODEL").ok();
+    let threshold_percent = crate::quota::fallback_threshold_percent_from_env();
+
+    let nominal_engine = maybe_config
         .as_ref()
-        .and_then(|cfg| cfg.model.clone())
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| "Gemini 4 Hydrogen (Medium)".to_string());
+        .and_then(|cfg| cfg.engine.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("antigravity");
+    let needs_quota_check = matches!(
+        nominal_engine.to_lowercase().as_str(),
+        "antigravity" | "agy" | "google"
+    ) && maybe_config.as_ref().and_then(|cfg| cfg.allow_fallback)
+        != Some(false)
+        && (maybe_config
+            .as_ref()
+            .and_then(|cfg| cfg.fallback_engine.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || default_fb_engine
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty()));
+
+    let quota_snapshot = if needs_quota_check {
+        Some(
+            crate::quota::AntigravityQuotaClient::from_env()
+                .fetch_quota()
+                .await,
+        )
+    } else {
+        None
+    };
+
+    let routing = resolve_engine_routing(
+        maybe_config.as_ref(),
+        quota_snapshot.as_ref(),
+        threshold_percent,
+        default_fb_engine.as_deref(),
+        default_fb_model.as_deref(),
+    );
+    let model = routing.model;
+    let engine = routing.engine;
+    info!(
+        "[ROUTING] agent={} engine={} model={} fallback_triggered={} reason={:?}",
+        agent_name, engine, model, routing.fallback_triggered, routing.reason
+    );
 
     // Env preview capped at 4000 chars for logs; full prompt & aidlc-state.md are mounted via ConfigMap
     let needs_context_cm = prompt.chars().count() > 4000 || aidlc_state_md.is_some();
@@ -898,11 +1040,6 @@ async fn spawn_agent_job_internal(
         .unwrap_or(5)
         .min(15);
 
-    let engine = maybe_config
-        .as_ref()
-        .and_then(|cfg| cfg.engine.clone())
-        .filter(|e| !e.trim().is_empty())
-        .unwrap_or_else(|| "antigravity".to_string());
     let is_antigravity = matches!(
         engine.to_lowercase().as_str(),
         "antigravity" | "agy" | "google"
@@ -925,7 +1062,14 @@ async fn spawn_agent_job_internal(
         json!({ "name": "AMARAKI_JOB_ID", "value": job_id }),
         json!({ "name": "ARAMAKI_JOB_ID", "value": job_id }),
         json!({ "name": "MAX_AGENT_ITERATIONS", "value": max_iterations.to_string() }),
+        json!({
+            "name": "AMARAKI_FALLBACK_TRIGGERED",
+            "value": routing.fallback_triggered.to_string()
+        }),
     ];
+    if let Some(ref reason) = routing.reason {
+        env_list.push(json!({ "name": "AMARAKI_ROUTING_REASON", "value": reason }));
+    }
     env_list.extend(build_handoff_env_vars(handoff));
 
     if is_antigravity {
@@ -6035,5 +6179,123 @@ Mission terminée avec succès.
         assert_eq!(p["models"]["qwen4:35b-a3b"]["id"], "qwen4:35b-a3b");
         assert_eq!(p["models"]["qwen4:35b-a3b"]["tool_call"], true);
         assert!(p["options"]["baseURL"].as_str().unwrap().ends_with("/v1"));
+    }
+
+    fn sample_quota(
+        usage_percent: f64,
+        can_launch: bool,
+    ) -> crate::quota::AntigravityQuotaResponse {
+        use crate::quota::{AccountQuota, AntigravityQuotaResponse, QuotaLimits, WindowUsage};
+
+        let window = WindowUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            used_tokens: 0,
+            quota_tokens: 5_000_000,
+            remaining_tokens: 5_000_000,
+            usage_percent,
+            calls: 1,
+        };
+
+        AntigravityQuotaResponse {
+            telemetry_available: true,
+            status: if can_launch { "OK" } else { "SATURATED" }.to_string(),
+            can_launch,
+            recommended_account: if can_launch {
+                Some("ai1@zacharie.org".to_string())
+            } else {
+                None
+            },
+            recommended_role: if can_launch {
+                Some("primary".to_string())
+            } else {
+                None
+            },
+            accounts: vec![AccountQuota {
+                email: "ai1@zacharie.org".to_string(),
+                role: "primary".to_string(),
+                status: if can_launch { "OK" } else { "SATURATED" }.to_string(),
+                usage_percent,
+                used_tokens_5h: 0,
+                remaining_tokens_5h: 5_000_000,
+                usage_percent_5h: usage_percent,
+                used_tokens_24h: 0,
+                remaining_tokens_24h: 20_000_000,
+                usage_percent_24h: usage_percent,
+                window_5h: window.clone(),
+                window_24h: window,
+                recent_429_errors: 0,
+                google_quota: None,
+            }],
+            limits: QuotaLimits {
+                quota_5h_tokens: 5_000_000,
+                quota_24h_tokens: 20_000_000,
+            },
+            checked_at: "2026-12-15T10:00:00Z".to_string(),
+            error: None,
+        }
+    }
+
+    fn sample_agent_config(allow_fallback: Option<bool>) -> AgentConfigMapData {
+        AgentConfigMapData {
+            name: "test-agent".to_string(),
+            description: None,
+            model: Some("Gemini 4 Hydrogen (Medium)".to_string()),
+            system_prompt: None,
+            mcp_servers: None,
+            max_iterations: Some(5),
+            env: std::collections::HashMap::new(),
+            skills: None,
+            git_repos: None,
+            engine: Some("antigravity".to_string()),
+            fallback_engine: Some("opencode".to_string()),
+            fallback_model: Some("ollama/llama3.1".to_string()),
+            allow_fallback,
+            thinking: None,
+            service_account: None,
+            active_deadline_seconds: None,
+            resources: None,
+            nfs_mounts: None,
+        }
+    }
+
+    #[test]
+    fn test_hybrid_routing_keeps_nominal_when_quota_healthy() {
+        let cfg = sample_agent_config(Some(true));
+        let quota = sample_quota(35.0, true);
+        let decision = resolve_engine_routing(Some(&cfg), Some(&quota), 85.0, None, None);
+
+        assert_eq!(decision.engine, "antigravity");
+        assert_eq!(decision.model, "Gemini 4 Hydrogen (Medium)");
+        assert!(!decision.fallback_triggered);
+        assert_eq!(decision.reason, None);
+    }
+
+    #[test]
+    fn test_hybrid_routing_fallbacks_to_opencode_when_quota_above_threshold() {
+        let cfg = sample_agent_config(None);
+        let quota = sample_quota(90.0, true);
+        let decision = resolve_engine_routing(Some(&cfg), Some(&quota), 85.0, None, None);
+
+        assert_eq!(decision.engine, "opencode");
+        assert_eq!(decision.model, "ollama/llama3.1");
+        assert!(decision.fallback_triggered);
+        assert!(decision.reason.unwrap().contains("90.0%"));
+    }
+
+    #[test]
+    fn test_hybrid_routing_respects_allow_fallback_false_for_critical_agent() {
+        let cfg = sample_agent_config(Some(false));
+        let quota = sample_quota(100.0, false);
+        let decision = resolve_engine_routing(Some(&cfg), Some(&quota), 85.0, None, None);
+
+        assert_eq!(decision.engine, "antigravity");
+        assert_eq!(decision.model, "Gemini 4 Hydrogen (Medium)");
+        assert!(!decision.fallback_triggered);
+        assert_eq!(
+            decision.reason.as_deref(),
+            Some("fallback_disabled_by_policy")
+        );
     }
 }
