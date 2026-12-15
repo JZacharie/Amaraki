@@ -835,6 +835,7 @@ mod tests {
             quota_24h_tokens: 20_000_000,
             timeout: Duration::from_millis(50),
             quota_cache_path: None,
+            user_map: std::collections::HashMap::new(),
         }));
         let mut orch = OrchestratorService::from_env(quota_client);
         orch.github_api_url = "http://127.0.0.1:1".to_string();

@@ -522,6 +522,7 @@ mod tests {
             quota_24h_tokens: 20_000_000,
             timeout: Duration::from_secs(2),
             quota_cache_path: None,
+            user_map: std::collections::HashMap::new(),
         };
         let quota_client = Arc::new(AntigravityQuotaClient::with_config(quota_config));
         let mut orchestrator = OrchestratorService::from_env(quota_client);
