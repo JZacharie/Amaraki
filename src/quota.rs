@@ -33,6 +33,7 @@ pub struct QuotaConfig {
     pub quota_24h_tokens: u64,
     pub timeout: Duration,
     pub quota_cache_path: Option<String>,
+    pub user_map: HashMap<String, String>,
 }
 
 impl QuotaConfig {
@@ -84,6 +85,13 @@ impl QuotaConfig {
             .filter(|v| !v.is_empty())
             .or_else(|| Some(DEFAULT_QUOTA_CACHE_PATH.to_string()));
 
+        let user_map = parse_user_map(
+            std::env::var("ANTIGRAVITY_USER_MAP")
+                .ok()
+                .as_deref()
+                .unwrap_or(""),
+        );
+
         Self {
             openobserve_url,
             openobserve_auth,
@@ -92,6 +100,7 @@ impl QuotaConfig {
             quota_24h_tokens,
             timeout: Duration::from_millis(timeout_ms),
             quota_cache_path,
+            user_map,
         }
     }
 }
@@ -301,8 +310,17 @@ impl AntigravityQuotaClient {
             vec![]
         };
 
-        let usage_5h_map = parse_usage_hits(&hits_5h);
-        let usage_24h_map = parse_usage_hits(&hits_24h);
+        let primary_account = self.config.accounts.first().map(String::as_str);
+        let usage_5h_map = remap_usage_map(
+            parse_usage_hits(&hits_5h),
+            &self.config.user_map,
+            primary_account,
+        );
+        let usage_24h_map = remap_usage_map(
+            parse_usage_hits(&hits_24h),
+            &self.config.user_map,
+            primary_account,
+        );
 
         let mut errors_429_map: HashMap<String, u64> = HashMap::new();
         match res_events_429 {
@@ -319,6 +337,8 @@ impl AntigravityQuotaClient {
                 err
             ),
         }
+        let errors_429_map =
+            remap_error_map(errors_429_map, &self.config.user_map, primary_account);
 
         let mut accounts = Vec::with_capacity(self.config.accounts.len());
         for (idx, email) in self.config.accounts.iter().enumerate() {
@@ -564,6 +584,69 @@ fn extract_u64(hit: &serde_json::Value, key: &str) -> u64 {
     }
 }
 
+fn parse_user_map(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split(',') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = k.trim().to_lowercase();
+            let val = v.trim().to_lowercase();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
+fn resolve_mapped_account(
+    user_key: &str,
+    user_map: &HashMap<String, String>,
+    primary_account: Option<&str>,
+) -> String {
+    if let Some(mapped) = user_map.get(user_key) {
+        return mapped.clone();
+    }
+    if !user_key.contains('@') {
+        if let Some(primary) = primary_account {
+            return primary.to_string();
+        }
+    }
+    user_key.to_string()
+}
+
+fn remap_usage_map(
+    raw_map: HashMap<String, RawUsage>,
+    user_map: &HashMap<String, String>,
+    primary_account: Option<&str>,
+) -> HashMap<String, RawUsage> {
+    let mut remapped = HashMap::new();
+    for (user, usage) in raw_map {
+        let target = resolve_mapped_account(&user, user_map, primary_account);
+        let entry = remapped.entry(target).or_insert_with(RawUsage::default);
+        entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+        entry.cache_read_tokens = entry
+            .cache_read_tokens
+            .saturating_add(usage.cache_read_tokens);
+        entry.calls = entry.calls.saturating_add(usage.calls);
+    }
+    remapped
+}
+
+fn remap_error_map(
+    raw_map: HashMap<String, u64>,
+    user_map: &HashMap<String, String>,
+    primary_account: Option<&str>,
+) -> HashMap<String, u64> {
+    let mut remapped = HashMap::new();
+    for (user, count) in raw_map {
+        let target = resolve_mapped_account(&user, user_map, primary_account);
+        let entry = remapped.entry(target).or_insert(0u64);
+        *entry = entry.saturating_add(count);
+    }
+    remapped
+}
+
 fn parse_usage_hits(hits: &[serde_json::Value]) -> HashMap<String, RawUsage> {
     let mut map = HashMap::new();
     for hit in hits {
@@ -674,7 +757,49 @@ mod tests {
             quota_24h_tokens: 4_000_000,
             timeout: Duration::from_secs(2),
             quota_cache_path: None,
+            user_map: HashMap::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn test_quota_remaps_os_username_to_primary_or_mapped_account() {
+        let url = spawn_mock_o2(MockO2State {
+            status: StatusCode::OK,
+            usage_5h: vec![
+                serde_json::json!({
+                    "user": "josep",
+                    "calls": 10,
+                    "input_tokens": 200_000,
+                    "output_tokens": 50_000,
+                    "cache_read_tokens": 100_000
+                }),
+                serde_json::json!({
+                    "user": "altuser",
+                    "calls": 2,
+                    "input_tokens": 40_000,
+                    "output_tokens": 10_000,
+                    "cache_read_tokens": 0
+                }),
+            ],
+            usage_24h: vec![],
+            events_429: vec![serde_json::json!({
+                "user": "josep",
+                "rate_limit_errors": 1
+            })],
+            tools_429: vec![],
+        })
+        .await;
+
+        let mut cfg = test_config(url);
+        cfg.user_map = parse_user_map("altuser=joseph.zacharie@gmail.com");
+        let client = AntigravityQuotaClient::with_config(cfg);
+        let resp = client.fetch_quota().await;
+
+        assert_eq!(resp.accounts[0].used_tokens_5h, 250_000);
+        assert_eq!(resp.accounts[0].window_5h.calls, 10);
+        assert_eq!(resp.accounts[0].recent_429_errors, 1);
+        assert_eq!(resp.accounts[1].used_tokens_5h, 50_000);
+        assert_eq!(resp.accounts[1].window_5h.calls, 2);
     }
 
     #[tokio::test]
