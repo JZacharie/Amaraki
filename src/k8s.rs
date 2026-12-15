@@ -1696,14 +1696,19 @@ def sync_repo(r):
     if token and 'https://' in url and '@' not in url:
         clone_url = url.replace('https://', f'https://x-access-token:{token}@')
 
+    blob_limit = os.environ.get('AMARAKI_GIT_BLOB_LIMIT', '5m').strip()
+    filter_args = ['--filter', f'blob:limit={blob_limit}'] if blob_limit else []
+
     logs = [f'==> Synchronisation shallow du repo [{name}] (branche: {branch}) vers {target_dir}...']
     if os.path.exists(target_dir) and os.path.exists(os.path.join(target_dir, '.git')):
-        subprocess.run(['git', 'fetch', '--depth', '1', 'origin', branch], cwd=target_dir, capture_output=True)
+        res = subprocess.run(['git', 'fetch', '--depth', '1', *filter_args, 'origin', branch], cwd=target_dir, capture_output=True)
+        if res.returncode != 0 and filter_args:
+            subprocess.run(['git', 'fetch', '--depth', '1', 'origin', branch], cwd=target_dir, capture_output=True)
         subprocess.run(['git', 'checkout', branch], cwd=target_dir, capture_output=True)
         subprocess.run(['git', 'pull', '--rebase', 'origin', branch], cwd=target_dir, capture_output=True)
     else:
         os.makedirs(os.path.dirname(target_dir), exist_ok=True)
-        res = subprocess.run(['git', 'clone', '--depth', '1', '--single-branch', '--branch', branch, clone_url, target_dir], capture_output=True, text=True)
+        res = subprocess.run(['git', 'clone', '--depth', '1', '--single-branch', *filter_args, '--branch', branch, clone_url, target_dir], capture_output=True, text=True)
         if res.returncode != 0:
             logs.append(f'⚠️ Échec clone direct (branche {branch}) : {res.stderr.strip()}. Tentative clone shallow standard...')
             subprocess.run(['git', 'clone', '--depth', '1', clone_url, target_dir], capture_output=True)
@@ -5080,9 +5085,10 @@ Erreur réseau lors de l'appel MCP.\n\
             "PATH must be exported before checking pre-baked CLIs"
         );
 
-        // 2. Shallow single-branch parallel git clone, no --no-single-branch
+        // 2. Shallow single-branch parallel git clone with blob size filter, no --no-single-branch
         assert!(script.contains("'--depth', '1'"));
         assert!(script.contains("'--single-branch'"));
+        assert!(script.contains("blob:limit="));
         assert!(script.contains("ThreadPoolExecutor"));
         assert!(!script.contains("--no-single-branch"));
 
