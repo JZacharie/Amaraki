@@ -221,7 +221,146 @@ pub fn resolve_otlp_endpoint() -> String {
         })
 }
 
+/// Maximum length (in Unicode scalar values) for standard OTel span attributes.
+pub const MAX_OTEL_ATTR_LEN: usize = 256;
+/// Maximum length (in Unicode scalar values) for OTel tool/output preview attributes.
+pub const MAX_OTEL_TOOL_OUTPUT_LEN: usize = 512;
+/// Maximum length (in Unicode scalar values) for `OTEL_RESOURCE_ATTRIBUTES` values.
+pub const MAX_OTEL_RESOURCE_VALUE_LEN: usize = 128;
+
+/// Strips ANSI escape sequences (CSI/OSC) and control characters from untrusted external
+/// strings, normalizes whitespace, and bounds the result to `max_chars` to prevent
+/// telemetry poisoning, log/attribute injection, and unbounded payload export to OpenObserve.
+pub fn sanitize_otel_attribute(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut chars = raw.chars().peekable();
+    let mut last_was_space = false;
+
+    while let Some(c) = chars.next() {
+        // Strip ANSI escape sequences: ESC [ ... <final_byte> or ESC ] ... (BEL | ESC \)
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if c == '\0' {
+            continue;
+        }
+
+        if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+            if !cleaned.is_empty() && !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+
+        if c.is_control() {
+            continue;
+        }
+
+        cleaned.push(c);
+        last_was_space = false;
+    }
+
+    let trimmed = cleaned.trim_end();
+    if max_chars == 0 {
+        return String::new();
+    }
+    let char_count = trimmed.chars().count();
+    if char_count <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 3 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let mut bounded: String = trimmed.chars().take(max_chars - 3).collect();
+    bounded.push_str("...");
+    bounded
+}
+
+/// Sanitizes an untrusted value for inclusion in `OTEL_RESOURCE_ATTRIBUTES`,
+/// additionally neutralising `,` and `=` delimiters to prevent attribute injection.
+pub fn sanitize_otel_resource_value(raw: &str, max_chars: usize) -> String {
+    sanitize_otel_attribute(raw, max_chars).replace([',', '='], "_")
+}
+
+/// Formats normalized `token_usage` attribute for OpenTelemetry spans.
+pub fn format_token_usage_attr(
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    available: bool,
+) -> String {
+    if !available {
+        return "unavailable".to_string();
+    }
+    format!(
+        "input={};output={};total={}",
+        input_tokens, output_tokens, total_tokens
+    )
+}
+
+/// Normalized attributes for a multi-stage Amaraki workflow OTel span.
+#[derive(Debug, Clone, Copy)]
+pub struct StageSpanContext<'a> {
+    pub workflow_id: &'a str,
+    pub stage: &'a str,
+    pub attempt: u32,
+    pub agent_name: &'a str,
+    pub model: Option<&'a str>,
+    pub token_usage: Option<&'a str>,
+    pub parent_traceparent: Option<&'a str>,
+}
+
+/// Creates a normalized `amaraki.workflow.stage` span correlated with `parent_traceparent`
+/// and carrying sanitized `stage`, `attempt`, `agent_name`, `model`, and `token_usage`.
+pub fn create_stage_span(ctx: &StageSpanContext<'_>) -> tracing::Span {
+    let wf_id = sanitize_otel_attribute(ctx.workflow_id, MAX_OTEL_ATTR_LEN);
+    let stage = sanitize_otel_attribute(ctx.stage, MAX_OTEL_ATTR_LEN);
+    let agent = sanitize_otel_attribute(ctx.agent_name, MAX_OTEL_ATTR_LEN);
+    let model = sanitize_otel_attribute(ctx.model.unwrap_or("unspecified"), MAX_OTEL_ATTR_LEN);
+    let token_usage =
+        sanitize_otel_attribute(ctx.token_usage.unwrap_or("pending"), MAX_OTEL_ATTR_LEN);
+    let attempt = ctx.attempt.max(1);
+
+    let span = tracing::info_span!(
+        "amaraki.workflow.stage",
+        workflow_id = %wf_id,
+        stage = %stage,
+        attempt = attempt,
+        agent_name = %agent,
+        model = %model,
+        token_usage = %token_usage
+    );
+    attach_parent_traceparent(&span, ctx.parent_traceparent);
+    span
+}
+
 /// Builds comma-separated `OTEL_RESOURCE_ATTRIBUTES` for a K8s agent runner Job.
+#[allow(dead_code)]
 pub fn build_otel_resource_attributes(
     job_id: &str,
     agent_name: &str,
@@ -229,16 +368,58 @@ pub fn build_otel_resource_attributes(
     issue_repo: Option<&str>,
     issue_number: Option<u64>,
 ) -> String {
-    let sanitize = |val: &str| val.replace([',', '='], "_");
+    build_otel_resource_attributes_with_stage(
+        job_id,
+        agent_name,
+        workflow_id,
+        None,
+        None,
+        issue_repo,
+        issue_number,
+    )
+}
+
+/// Builds comma-separated `OTEL_RESOURCE_ATTRIBUTES` including optional multi-stage
+/// `amaraki.stage` and `amaraki.attempt` metadata, with strict sanitization.
+pub fn build_otel_resource_attributes_with_stage(
+    job_id: &str,
+    agent_name: &str,
+    workflow_id: Option<&str>,
+    stage: Option<&str>,
+    attempt: Option<u32>,
+    issue_repo: Option<&str>,
+    issue_number: Option<u64>,
+) -> String {
     let mut attrs = vec![
-        format!("amaraki.job_id={}", sanitize(job_id)),
-        format!("amaraki.agent={}", sanitize(agent_name)),
+        format!(
+            "amaraki.job_id={}",
+            sanitize_otel_resource_value(job_id, MAX_OTEL_RESOURCE_VALUE_LEN)
+        ),
+        format!(
+            "amaraki.agent={}",
+            sanitize_otel_resource_value(agent_name, MAX_OTEL_RESOURCE_VALUE_LEN)
+        ),
     ];
     if let Some(wf) = workflow_id.filter(|s| !s.trim().is_empty()) {
-        attrs.push(format!("amaraki.workflow_id={}", sanitize(wf.trim())));
+        attrs.push(format!(
+            "amaraki.workflow_id={}",
+            sanitize_otel_resource_value(wf, MAX_OTEL_RESOURCE_VALUE_LEN)
+        ));
+    }
+    if let Some(st) = stage.filter(|s| !s.trim().is_empty()) {
+        attrs.push(format!(
+            "amaraki.stage={}",
+            sanitize_otel_resource_value(st, MAX_OTEL_RESOURCE_VALUE_LEN)
+        ));
+    }
+    if let Some(att) = attempt {
+        attrs.push(format!("amaraki.attempt={}", att.max(1)));
     }
     if let Some(repo) = issue_repo.filter(|s| !s.trim().is_empty()) {
-        attrs.push(format!("issue.repo={}", sanitize(repo.trim())));
+        attrs.push(format!(
+            "issue.repo={}",
+            sanitize_otel_resource_value(repo, MAX_OTEL_RESOURCE_VALUE_LEN)
+        ));
     }
     if let Some(num) = issue_number {
         attrs.push(format!("issue.number={}", num));
@@ -352,5 +533,181 @@ mod tests {
         assert!(attrs.contains("amaraki.workflow_id=wf-abc"));
         assert!(attrs.contains("issue.repo=JZacharie/Amaraki"));
         assert!(attrs.contains("issue.number=72"));
+    }
+
+    #[test]
+    fn test_sanitize_otel_attribute_strips_ansi_controls_and_bounds_utf8() {
+        let poisoned =
+            "feat(otel): \x1b[31mFAKE_ERROR\x1b[0m\n\r\t\0injected=line\x1b]0;title\x07  end";
+        let sanitized = sanitize_otel_attribute(poisoned, MAX_OTEL_ATTR_LEN);
+        assert_eq!(sanitized, "feat(otel): FAKE_ERROR injected=line end");
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\0'));
+
+        // Multi-byte UTF-8 truncation must never panic and must respect max_chars
+        let long_utf8 = "é🚀".repeat(20);
+        let bounded = sanitize_otel_attribute(&long_utf8, 10);
+        assert_eq!(bounded.chars().count(), 10);
+        assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn test_sanitize_otel_resource_value_prevents_attribute_injection() {
+        let poisoned_repo = "JZacharie/Amaraki,service.name=hijacked\n\x1b[31m=true";
+        let attrs = build_otel_resource_attributes_with_stage(
+            "job-1",
+            "opencode",
+            Some("wf-1"),
+            Some("construction"),
+            Some(2),
+            Some(poisoned_repo),
+            Some(78),
+        );
+        assert!(attrs.contains("amaraki.stage=construction"));
+        assert!(attrs.contains("amaraki.attempt=2"));
+        assert!(!attrs.contains(",service.name="));
+        assert!(attrs.contains("issue.repo=JZacharie/Amaraki_service.name_hijacked _true"));
+    }
+
+    #[test]
+    fn test_format_token_usage_attr() {
+        assert_eq!(
+            format_token_usage_attr(1200, 350, 1550, true),
+            "input=1200;output=350;total=1550"
+        );
+        assert_eq!(format_token_usage_attr(0, 0, 0, false), "unavailable");
+    }
+
+    #[test]
+    fn test_multistage_spans_correlate_on_single_trace_and_sanitize_attributes() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::layer::Context as LayerContext;
+        use tracing_subscriber::Layer;
+
+        #[derive(Default, Clone)]
+        struct CapturedSpan {
+            name: String,
+            fields: HashMap<String, String>,
+        }
+
+        struct FieldVisitor<'a>(&'a mut HashMap<String, String>);
+        impl<'a> Visit for FieldVisitor<'a> {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{:?}", value));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+        }
+
+        struct CaptureLayer(Arc<Mutex<Vec<CapturedSpan>>>);
+        impl<S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> Layer<S>
+            for CaptureLayer
+        {
+            fn on_new_span(
+                &self,
+                attrs: &tracing::span::Attributes<'_>,
+                _id: &tracing::span::Id,
+                _ctx: LayerContext<'_, S>,
+            ) {
+                let mut fields = HashMap::new();
+                attrs.record(&mut FieldVisitor(&mut fields));
+                self.0.lock().unwrap().push(CapturedSpan {
+                    name: attrs.metadata().name().to_string(),
+                    fields,
+                });
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let provider = SdkTracerProvider::builder().build();
+        let tracer = provider.tracer("amaraki-multistage-test");
+        let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+        let subscriber = tracing_subscriber::registry()
+            .with(otel_layer)
+            .with(CaptureLayer(captured.clone()));
+
+        let root_tp = "00-11112222333344445555666677778888-9999aaaabbbbcccc-01";
+
+        tracing::subscriber::with_default(subscriber, || {
+            let s1 = create_stage_span(&StageSpanContext {
+                workflow_id: "wf-78",
+                stage: "inception",
+                attempt: 1,
+                agent_name: "architect-inception",
+                model: Some("claude-sonnet-4"),
+                token_usage: Some("input=100;output=50;total=150"),
+                parent_traceparent: Some(root_tp),
+            });
+            let tp1 = span_traceparent(&s1).expect("stage 1 traceparent");
+            assert_eq!(
+                extract_trace_id(&tp1).as_deref(),
+                Some("11112222333344445555666677778888")
+            );
+
+            let s2 = create_stage_span(&StageSpanContext {
+                workflow_id: "wf-78",
+                stage: "construction",
+                attempt: 2,
+                agent_name: "builder\x1b[31m\n-evil",
+                model: Some("gpt-5\0-codex"),
+                token_usage: Some("input=500;output=200;total=700"),
+                parent_traceparent: Some(&tp1),
+            });
+            let tp2 = span_traceparent(&s2).expect("stage 2 traceparent");
+            assert_eq!(
+                extract_trace_id(&tp2).as_deref(),
+                Some("11112222333344445555666677778888")
+            );
+            assert_ne!(tp1, tp2);
+        });
+
+        let spans = captured.lock().unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].name, "amaraki.workflow.stage");
+        assert_eq!(
+            spans[0].fields.get("stage").map(String::as_str),
+            Some("inception")
+        );
+        assert_eq!(
+            spans[0].fields.get("attempt").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            spans[0].fields.get("agent_name").map(String::as_str),
+            Some("architect-inception")
+        );
+        assert_eq!(
+            spans[0].fields.get("model").map(String::as_str),
+            Some("claude-sonnet-4")
+        );
+        assert_eq!(
+            spans[0].fields.get("token_usage").map(String::as_str),
+            Some("input=100;output=50;total=150")
+        );
+
+        assert_eq!(
+            spans[1].fields.get("stage").map(String::as_str),
+            Some("construction")
+        );
+        assert_eq!(
+            spans[1].fields.get("attempt").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            spans[1].fields.get("agent_name").map(String::as_str),
+            Some("builder -evil")
+        );
+        assert_eq!(
+            spans[1].fields.get("model").map(String::as_str),
+            Some("gpt-5-codex")
+        );
     }
 }

@@ -359,10 +359,16 @@ pub async fn trigger_handler(
         }
 
         let incoming_traceparent = crate::otel::extract_traceparent_from_headers(&headers);
+        let sanitized_agent =
+            crate::otel::sanitize_otel_attribute(&agent_name, crate::otel::MAX_OTEL_ATTR_LEN);
+        let sanitized_channel =
+            crate::otel::sanitize_otel_attribute(&channel, crate::otel::MAX_OTEL_ATTR_LEN);
         let trigger_span = tracing::info_span!(
             "amaraki.trigger.dispatch",
-            agent_name = %agent_name,
-            channel = %channel
+            stage = "dispatch",
+            attempt = 1_u32,
+            agent_name = %sanitized_agent,
+            channel = %sanitized_channel
         );
         crate::otel::attach_parent_traceparent(&trigger_span, incoming_traceparent.as_deref());
 

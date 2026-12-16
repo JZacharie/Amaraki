@@ -275,11 +275,18 @@ pub async fn resolve_gate_handler(
                         max_depth: wf.max_depth,
                         visited_agents: wf.visited_agents(),
                         traceparent: wf.traceparent.clone(),
+                        stage: Some(wf.phase.as_str().to_string()),
                     };
+                    let sanitized_agent = crate::otel::sanitize_otel_attribute(
+                        &wf.agent_name,
+                        crate::otel::MAX_OTEL_ATTR_LEN,
+                    );
                     let gate_span = tracing::info_span!(
                         "amaraki.workflow.gate_approved",
                         workflow_id = %wf.id,
-                        agent_name = %wf.agent_name
+                        stage = %wf.phase.as_str(),
+                        attempt = (wf.handoff_depth as u32) + 1,
+                        agent_name = %sanitized_agent
                     );
                     crate::otel::attach_parent_traceparent(&gate_span, wf.traceparent.as_deref());
                     match k8s::spawn_agent_job_with_handoff(
@@ -389,11 +396,18 @@ pub async fn handoff_handler(
                         max_depth: wf.max_depth,
                         visited_agents: wf.visited_agents(),
                         traceparent: wf.traceparent.clone(),
+                        stage: Some(wf.phase.as_str().to_string()),
                     };
+                    let sanitized_agent = crate::otel::sanitize_otel_attribute(
+                        &wf.agent_name,
+                        crate::otel::MAX_OTEL_ATTR_LEN,
+                    );
                     let handoff_span = tracing::info_span!(
                         "amaraki.workflow.handoff",
                         workflow_id = %wf.id,
-                        agent_name = %wf.agent_name,
+                        stage = %wf.phase.as_str(),
+                        attempt = (wf.handoff_depth as u32) + 1,
+                        agent_name = %sanitized_agent,
                         handoff_depth = wf.handoff_depth
                     );
                     crate::otel::attach_parent_traceparent(

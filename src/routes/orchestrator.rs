@@ -353,11 +353,26 @@ pub async fn dispatch_handler(
             Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
             Ok(true) => {
                 let incoming_traceparent = crate::otel::extract_traceparent_from_headers(&headers);
+                let sanitized_agent = crate::otel::sanitize_otel_attribute(
+                    &agent_name,
+                    crate::otel::MAX_OTEL_ATTR_LEN,
+                );
+                let sanitized_repo = crate::otel::sanitize_otel_attribute(
+                    &full_repo,
+                    crate::otel::MAX_OTEL_ATTR_LEN,
+                );
+                let sanitized_title = crate::otel::sanitize_otel_attribute(
+                    issue_ctx.title.as_deref().unwrap_or(""),
+                    crate::otel::MAX_OTEL_ATTR_LEN,
+                );
                 let dispatch_span = tracing::info_span!(
                     "amaraki.orchestrator.dispatch",
-                    agent_name = %agent_name,
-                    repo = %full_repo,
-                    issue_number = payload.issue_number
+                    stage = "dispatch",
+                    attempt = 1_u32,
+                    agent_name = %sanitized_agent,
+                    repo = %sanitized_repo,
+                    issue_number = payload.issue_number,
+                    issue_title = %sanitized_title
                 );
                 crate::otel::attach_parent_traceparent(
                     &dispatch_span,

@@ -733,6 +733,7 @@ pub struct HandoffMetadata {
     pub max_depth: u8,
     pub visited_agents: Vec<String>,
     pub traceparent: Option<String>,
+    pub stage: Option<String>,
 }
 
 /// Builds bounded handoff environment variables for K8s agent Jobs, replacing the global
@@ -1411,10 +1412,30 @@ async fn spawn_agent_job_internal(
         .cloned()
         .or_else(|| crate::metrics::extract_issue_context(None, prompt));
 
+    let stage_name = handoff
+        .and_then(|h| h.stage.as_deref())
+        .unwrap_or("execution");
+    let attempt_num = handoff.map(|h| (h.handoff_depth as u32) + 1).unwrap_or(1);
+    let sanitized_agent =
+        crate::otel::sanitize_otel_attribute(agent_name, crate::otel::MAX_OTEL_ATTR_LEN);
+    let sanitized_model =
+        crate::otel::sanitize_otel_attribute(&model, crate::otel::MAX_OTEL_ATTR_LEN);
+    let sanitized_issue_title = effective_issue
+        .as_ref()
+        .and_then(|i| i.title.as_deref())
+        .map(|t| crate::otel::sanitize_otel_attribute(t, crate::otel::MAX_OTEL_ATTR_LEN))
+        .unwrap_or_default();
+
     let job_span = tracing::info_span!(
         "amaraki.k8s.job.spawn",
         job_id = %job_id,
-        agent = %agent_name,
+        agent = %sanitized_agent,
+        agent_name = %sanitized_agent,
+        stage = %crate::otel::sanitize_otel_attribute(stage_name, crate::otel::MAX_OTEL_ATTR_LEN),
+        attempt = attempt_num,
+        model = %sanitized_model,
+        token_usage = "pending",
+        issue_title = %sanitized_issue_title,
         workflow_id = tracing::field::Empty
     );
     if let Some(h) = handoff {
@@ -1441,7 +1462,13 @@ async fn spawn_agent_job_internal(
     );
     if let Some(ref issue) = effective_issue {
         if let Some(ref repo) = issue.repo {
-            job_annotations.insert("amaraki.io/issue-repo".to_string(), json!(repo));
+            job_annotations.insert(
+                "amaraki.io/issue-repo".to_string(),
+                json!(crate::otel::sanitize_otel_attribute(
+                    repo,
+                    crate::otel::MAX_OTEL_ATTR_LEN
+                )),
+            );
         }
         if let Some(num) = issue.number {
             job_annotations.insert(
@@ -1450,13 +1477,31 @@ async fn spawn_agent_job_internal(
             );
         }
         if let Some(ref url) = issue.url {
-            job_annotations.insert("amaraki.io/issue-url".to_string(), json!(url));
+            job_annotations.insert(
+                "amaraki.io/issue-url".to_string(),
+                json!(crate::otel::sanitize_otel_attribute(
+                    url,
+                    crate::otel::MAX_OTEL_ATTR_LEN
+                )),
+            );
         }
         if let Some(ref title) = issue.title {
-            job_annotations.insert("amaraki.io/issue-title".to_string(), json!(title));
+            job_annotations.insert(
+                "amaraki.io/issue-title".to_string(),
+                json!(crate::otel::sanitize_otel_attribute(
+                    title,
+                    crate::otel::MAX_OTEL_ATTR_LEN
+                )),
+            );
         }
         if let Some(ref source) = issue.source {
-            job_annotations.insert("amaraki.io/source".to_string(), json!(source));
+            job_annotations.insert(
+                "amaraki.io/source".to_string(),
+                json!(crate::otel::sanitize_otel_attribute(
+                    source,
+                    crate::otel::MAX_OTEL_ATTR_LEN
+                )),
+            );
         }
     }
 
@@ -1566,10 +1611,12 @@ pub fn inject_otel_env_and_annotations(
         }));
     }
     if !has_env(env_list, "OTEL_RESOURCE_ATTRIBUTES") {
-        let attrs = crate::otel::build_otel_resource_attributes(
+        let attrs = crate::otel::build_otel_resource_attributes_with_stage(
             job_id,
             agent_name,
             handoff.map(|h| h.workflow_id.as_str()),
+            handoff.and_then(|h| h.stage.as_deref()),
+            handoff.map(|h| (h.handoff_depth as u32) + 1),
             issue_context.and_then(|i| i.repo.as_deref()),
             issue_context.and_then(|i| i.number),
         );
@@ -4124,6 +4171,44 @@ pub fn spawn_job_report_watcher(
                         let effective_model =
                             parsed_model.or_else(|| Some(extract_job_metadata(&job).model));
                         let analysis = analyze_agent_mission_result(&raw_logs, succeeded > 0);
+                        let job_annotations = job.metadata.annotations.as_ref();
+                        let parent_tp = job_annotations
+                            .and_then(|a| a.get("amaraki.section9/traceparent"))
+                            .map(|s| s.as_str());
+                        let token_usage_attr = crate::otel::format_token_usage_attr(
+                            token_usage.input_tokens,
+                            token_usage.output_tokens,
+                            token_usage.total_tokens,
+                            token_usage.available,
+                        );
+                        let sanitized_model = crate::otel::sanitize_otel_attribute(
+                            effective_model.as_deref().unwrap_or("unspecified"),
+                            crate::otel::MAX_OTEL_ATTR_LEN,
+                        );
+                        let sanitized_agent = crate::otel::sanitize_otel_attribute(
+                            &agent_name,
+                            crate::otel::MAX_OTEL_ATTR_LEN,
+                        );
+                        let sanitized_output = crate::otel::sanitize_otel_attribute(
+                            &analysis.summary_note,
+                            crate::otel::MAX_OTEL_TOOL_OUTPUT_LEN,
+                        );
+                        let completed_span = tracing::info_span!(
+                            "amaraki.k8s.job.completed",
+                            job_id = %job_id,
+                            stage = "completion",
+                            attempt = 1_u32,
+                            agent_name = %sanitized_agent,
+                            model = %sanitized_model,
+                            token_usage = %token_usage_attr,
+                            token_usage.input = token_usage.input_tokens,
+                            token_usage.output = token_usage.output_tokens,
+                            token_usage.total = token_usage.total_tokens,
+                            output_summary = %sanitized_output,
+                            success = analysis.is_real_success
+                        );
+                        crate::otel::attach_parent_traceparent(&completed_span, parent_tp);
+                        let _completed_guard = completed_span.enter();
                         let duration = if let (Some(start), Some(complete)) =
                             (status.start_time.as_ref(), status.completion_time.as_ref())
                         {
@@ -5166,6 +5251,7 @@ Erreur réseau lors de l'appel MCP.\n\
                 "builder-construction".to_string(),
             ],
             traceparent: None,
+            stage: None,
         };
         let envs_mid = build_handoff_env_vars(Some(&meta_mid));
         assert_eq!(find_val(&envs_mid, "AMARAKI_WORKFLOW_ID"), "wf-abc123");
@@ -5187,6 +5273,7 @@ Erreur réseau lors de l'appel MCP.\n\
                 "verifier-operations".to_string(),
             ],
             traceparent: None,
+            stage: None,
         };
         let envs_limit = build_handoff_env_vars(Some(&meta_limit));
         assert_eq!(find_val(&envs_limit, "ALLOW_BOUNDED_HANDOFF"), "false");
@@ -5202,6 +5289,7 @@ Erreur réseau lors de l'appel MCP.\n\
             max_depth: 3,
             visited_agents: vec!["po".to_string()],
             traceparent: Some(parent_tp.to_string()),
+            stage: Some("construction".to_string()),
         };
         let issue = crate::metrics::IssueContext {
             repo: Some("JZacharie/Amaraki".to_string()),
@@ -5242,6 +5330,8 @@ Erreur réseau lors de l'appel MCP.\n\
         assert!(attrs.contains("amaraki.job_id=opencode-72"));
         assert!(attrs.contains("amaraki.agent=opencode"));
         assert!(attrs.contains("amaraki.workflow_id=wf-otel-72"));
+        assert!(attrs.contains("amaraki.stage=construction"));
+        assert!(attrs.contains("amaraki.attempt=2"));
         assert!(attrs.contains("issue.repo=JZacharie/Amaraki"));
         assert!(attrs.contains("issue.number=72"));
         assert_eq!(

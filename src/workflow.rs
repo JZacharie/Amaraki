@@ -661,10 +661,16 @@ impl WorkflowStore {
             .and_then(crate::otel::parse_traceparent)
             .map(|sc| crate::otel::format_span_context(&sc))
             .unwrap_or_else(crate::otel::current_or_new_traceparent);
+        let sanitized_agent =
+            crate::otel::sanitize_otel_attribute(&input.agent_name, crate::otel::MAX_OTEL_ATTR_LEN);
         let wf_span = tracing::info_span!(
             "amaraki.workflow.created",
             workflow_id = %id,
-            agent_name = %input.agent_name,
+            stage = "inception",
+            attempt = 1_u32,
+            agent_name = %sanitized_agent,
+            model = "unspecified",
+            token_usage = "pending",
             traceparent = %root_traceparent
         );
         crate::otel::attach_parent_traceparent(&wf_span, Some(&root_traceparent));
@@ -739,6 +745,7 @@ impl WorkflowStore {
         } else {
             WorkflowPhase::Inception
         };
+        wf_span.record("stage", phase.as_str());
         let current_bolt_index = if status == WorkflowStatus::AwaitingHitl || bolts.len() <= 1 {
             0
         } else {
@@ -940,6 +947,17 @@ impl WorkflowStore {
             }
         }
 
+        let stage_span = crate::otel::create_stage_span(&crate::otel::StageSpanContext {
+            workflow_id: &wf.id,
+            stage: wf.phase.as_str(),
+            attempt: (wf.handoff_depth as u32) + 1,
+            agent_name: &wf.agent_name,
+            model: None,
+            token_usage: None,
+            parent_traceparent: wf.traceparent.as_deref(),
+        });
+        let _stage_guard = stage_span.enter();
+
         wf.refresh_markdown();
         {
             let mut lock = self.workflows.write().await;
@@ -1005,6 +1023,9 @@ impl WorkflowStore {
             ));
         }
 
+        let sanitized_output = output_summary.as_deref().map(|s| {
+            crate::otel::sanitize_otel_attribute(s, crate::otel::MAX_OTEL_TOOL_OUTPUT_LEN)
+        });
         let now = Utc::now();
         if let Some(bolt) = wf.bolts.get_mut(wf.current_bolt_index) {
             bolt.status = BoltStatus::Completed;
@@ -1037,6 +1058,25 @@ impl WorkflowStore {
                             decision: None,
                         });
                         wf.phase = next_phase;
+                        let stage_span =
+                            crate::otel::create_stage_span(&crate::otel::StageSpanContext {
+                                workflow_id: &wf.id,
+                                stage: wf.phase.as_str(),
+                                attempt: (wf.handoff_depth as u32) + 1,
+                                agent_name: &wf.agent_name,
+                                model: None,
+                                token_usage: None,
+                                parent_traceparent: wf.traceparent.as_deref(),
+                            });
+                        let _stage_guard = stage_span.enter();
+                        if let Some(ref summary) = sanitized_output {
+                            tracing::info!(
+                                workflow_id = %wf.id,
+                                stage = %wf.phase.as_str(),
+                                output_summary = %summary,
+                                "Workflow bolt awaiting HITL"
+                            );
+                        }
                         wf.refresh_markdown();
                         {
                             let mut lock = self.workflows.write().await;
@@ -1050,6 +1090,25 @@ impl WorkflowStore {
             wf.bolts[wf.current_bolt_index].status = BoltStatus::InProgress;
             wf.bolts[wf.current_bolt_index].started_at = Some(now);
             wf.phase = next_phase;
+        }
+
+        let stage_span = crate::otel::create_stage_span(&crate::otel::StageSpanContext {
+            workflow_id: &wf.id,
+            stage: wf.phase.as_str(),
+            attempt: (wf.handoff_depth as u32) + 1,
+            agent_name: &wf.agent_name,
+            model: None,
+            token_usage: None,
+            parent_traceparent: wf.traceparent.as_deref(),
+        });
+        let _stage_guard = stage_span.enter();
+        if let Some(ref summary) = sanitized_output {
+            tracing::info!(
+                workflow_id = %wf.id,
+                stage = %wf.phase.as_str(),
+                output_summary = %summary,
+                "Workflow bolt advanced"
+            );
         }
 
         wf.refresh_markdown();
@@ -1195,6 +1254,16 @@ impl WorkflowStore {
         wf.phase = input.to_phase;
         wf.status = WorkflowStatus::Active;
         wf.pending_gate = None;
+        let handoff_span = crate::otel::create_stage_span(&crate::otel::StageSpanContext {
+            workflow_id: &wf.id,
+            stage: wf.phase.as_str(),
+            attempt: (wf.handoff_depth as u32) + 1,
+            agent_name: &wf.agent_name,
+            model: None,
+            token_usage: None,
+            parent_traceparent: wf.traceparent.as_deref(),
+        });
+        let _handoff_guard = handoff_span.enter();
         wf.refresh_markdown();
 
         {
