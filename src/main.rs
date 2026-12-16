@@ -570,8 +570,16 @@ async fn handle_slack_event(
                 event.channel, user_id, prompt_preview
             );
             let state_clone = state.clone();
-            let channel_name = event.channel.clone();
-            let user_name = user_id.to_string();
+            let channel_name = crate::otel::sanitize_otel_attribute(
+                &event.channel,
+                crate::otel::MAX_OTEL_ATTR_LEN,
+            );
+            let user_name =
+                crate::otel::sanitize_otel_attribute(user_id, crate::otel::MAX_OTEL_ATTR_LEN);
+            let safe_prompt_preview = crate::otel::sanitize_otel_attribute(
+                &prompt_preview,
+                crate::otel::MAX_OTEL_ATTR_LEN,
+            );
             tokio::spawn(
                 async move {
                     if let Err(e) = process_agent_request(state_clone, event).await {
@@ -582,7 +590,7 @@ async fn handle_slack_event(
                     "amaraki_agent_request",
                     "slack.channel" = %channel_name,
                     "slack.user" = %user_name,
-                    "prompt.preview" = %prompt_preview
+                    "prompt.preview" = %safe_prompt_preview
                 )),
             );
         }
@@ -995,6 +1003,7 @@ async fn process_agent_request(
                     max_depth: wf.max_depth,
                     visited_agents: wf.visited_agents(),
                     traceparent: wf.traceparent.clone(),
+                    stage: Some(wf.phase.as_str().to_string()),
                 })
         } else {
             None

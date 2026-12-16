@@ -359,10 +359,16 @@ pub async fn trigger_handler(
         }
 
         let incoming_traceparent = crate::otel::extract_traceparent_from_headers(&headers);
+        let sanitized_agent =
+            crate::otel::sanitize_otel_attribute(&agent_name, crate::otel::MAX_OTEL_ATTR_LEN);
+        let sanitized_channel =
+            crate::otel::sanitize_otel_attribute(&channel, crate::otel::MAX_OTEL_ATTR_LEN);
         let trigger_span = tracing::info_span!(
             "amaraki.trigger.dispatch",
-            agent_name = %agent_name,
-            channel = %channel
+            stage = "dispatch",
+            attempt = 1_u32,
+            agent_name = %sanitized_agent,
+            channel = %sanitized_channel
         );
         crate::otel::attach_parent_traceparent(&trigger_span, incoming_traceparent.as_deref());
 
@@ -754,7 +760,20 @@ mod tests {
         assert!(body.estimated_duration > 0);
 
         // Wait for simulated completion + async callback + Mnemosyne decisions
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ready = {
+                let cbs = callbacks.lock().await;
+                let decs = decisions.lock().await;
+                !cbs.is_empty()
+                    && decs.iter().any(|d| d["event_type"] == "agent_selection")
+                    && decs.iter().any(|d| d["event_type"] == "mission_callback")
+            };
+            if ready || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
 
         let cbs = callbacks.lock().await;
         assert_eq!(cbs.len(), 1);
