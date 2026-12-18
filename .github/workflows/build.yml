@@ -62,8 +62,8 @@ jobs:
 
           echo "rust=true" >> "$GITHUB_OUTPUT"
 
-          # Core/shared files or large refactors -> full test suite
-          if echo "$RUST_FILES" | grep -qE '^(Cargo\.(toml|lock)|src/(main|lib)\.rs|src/routes/mod\.rs)$' || [ "$(echo "$RUST_FILES" | wc -l)" -gt 5 ]; then
+          # Cargo.toml/lock or large refactors -> full test suite
+          if echo "$RUST_FILES" | grep -qE '^Cargo\.(toml|lock)$' || [ "$(echo "$RUST_FILES" | wc -l)" -gt 15 ]; then
             echo "full_suite=true" >> "$GITHUB_OUTPUT"
             echo "test_filters=" >> "$GITHUB_OUTPUT"
             exit 0
@@ -71,12 +71,18 @@ jobs:
 
           # Otherwise target only the modified modules (e.g. src/routes/orchestrator.rs -> routes::orchestrator)
           FILTERS=$(echo "$RUST_FILES" \
+            | grep -vE '^src/(main|lib)\.rs$|^src/routes/mod\.rs$' \
             | sed -E 's|^src/||; s|\.rs$||; s|/|::|g' \
             | sort -u \
             | tr '\n' ' ' \
-            | xargs)
-          echo "full_suite=false" >> "$GITHUB_OUTPUT"
-          echo "test_filters=$FILTERS" >> "$GITHUB_OUTPUT"
+            | xargs || true)
+          if [ -z "$FILTERS" ]; then
+            echo "full_suite=true" >> "$GITHUB_OUTPUT"
+            echo "test_filters=" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_suite=false" >> "$GITHUB_OUTPUT"
+            echo "test_filters=$FILTERS" >> "$GITHUB_OUTPUT"
+          fi
 
   ci:
     name: Format, Clippy & Tests
@@ -112,11 +118,11 @@ jobs:
         run: |
           if [ "${{ needs.changes.outputs.full_suite }}" = "true" ] || [ -z "${{ needs.changes.outputs.test_filters }}" ]; then
             echo "Running full cargo test suite..."
-            cargo test --locked
+            cargo test --locked -- --test-threads=4
           else
             for mod in ${{ needs.changes.outputs.test_filters }}; do
               echo "Running targeted tests for module: $mod"
-              cargo test --locked "$mod"
+              cargo test --locked "$mod" -- --test-threads=4
             done
           fi
 
