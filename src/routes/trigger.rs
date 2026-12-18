@@ -269,13 +269,20 @@ pub async fn trigger_handler(
                     }
                 };
 
+                let is_pr_fix = payload
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.get("pr_number"))
+                    .and_then(|v| v.as_u64())
+                    .is_some();
+
                 if let Some(blocking) = orch
                     .find_repo_lock(
                         repo,
                         &state.metrics,
                         state.k8s_client.as_ref(),
                         &state.namespace,
-                        true,
+                        !is_pr_fix,
                     )
                     .await
                 {

@@ -1986,7 +1986,7 @@ mod tests {
         store
             .record_agent_spawn(
                 "job-run-1",
-                "agent-issue-delivery",
+                "agent-ishikawa",
                 "gemini-3-flash",
                 "#ai",
                 "Traite JZacharie/Amaraki#30",
@@ -2098,7 +2098,7 @@ mod tests {
         store
             .record_agent_spawn(
                 "job-tokens-1",
-                "agent-issue-delivery",
+                "agent-ishikawa",
                 "Gemini 4 Hydrogen (Medium)",
                 "#ai",
                 "Implement feature #52",

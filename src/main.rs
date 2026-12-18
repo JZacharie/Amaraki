@@ -400,6 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/metrics", get(web::prometheus_metrics_handler))
         .route("/api/reports", get(web::agent_reports_handler))
         .route("/api/jobs/running", get(web::running_jobs_handler))
+        .route("/api/jobs/recent", get(web::recent_jobs_handler))
         .route("/api/jobs/:job_id/logs", get(web::job_logs_handler))
         .route("/api/jobs/:job_id/stop", post(web::stop_job_handler))
         .route(

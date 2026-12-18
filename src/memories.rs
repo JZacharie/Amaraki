@@ -1321,7 +1321,7 @@ mod tests {
 
     #[test]
     fn test_is_valid_agent_name() {
-        assert!(is_valid_agent_name("agent-issue-delivery"));
+        assert!(is_valid_agent_name("agent-ishikawa"));
         assert!(is_valid_agent_name("opencode_mnemosyne"));
         assert!(!is_valid_agent_name(""));
         assert!(!is_valid_agent_name("../etc/passwd"));

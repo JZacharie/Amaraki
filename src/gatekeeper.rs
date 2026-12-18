@@ -598,7 +598,7 @@ mod tests {
             "builder-construction"
         );
         assert_eq!(
-            GatekeeperStore::canonical_broad_agent("agent-issue-delivery"),
+            GatekeeperStore::canonical_broad_agent("agent-ishikawa"),
             "builder-construction"
         );
         assert_eq!(
