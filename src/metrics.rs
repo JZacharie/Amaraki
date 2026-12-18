@@ -448,6 +448,8 @@ pub struct MetricsStore {
     requests_success: AtomicU64,
     requests_failed: AtomicU64,
     agents_spawned_total: AtomicU64,
+    proxmox_update_success_total: AtomicU64,
+    proxmox_update_failure_total: AtomicU64,
     agent_stats: Arc<RwLock<HashMap<String, AgentStats>>>,
     model_stats: Arc<RwLock<HashMap<String, ModelStats>>>,
     tool_stats: Arc<RwLock<HashMap<String, ToolStats>>>,
@@ -504,6 +506,8 @@ impl MetricsStore {
             requests_success: AtomicU64::new(0),
             requests_failed: AtomicU64::new(0),
             agents_spawned_total: AtomicU64::new(0),
+            proxmox_update_success_total: AtomicU64::new(0),
+            proxmox_update_failure_total: AtomicU64::new(0),
             agent_stats: Arc::new(RwLock::new(HashMap::new())),
             model_stats: Arc::new(RwLock::new(HashMap::new())),
             tool_stats: Arc::new(RwLock::new(HashMap::new())),
@@ -517,6 +521,16 @@ impl MetricsStore {
             pending_decisions: Arc::new(RwLock::new(VecDeque::new())),
             callback_urls: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn record_proxmox_update_success(&self) {
+        self.proxmox_update_success_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_proxmox_update_failure(&self) {
+        self.proxmox_update_failure_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn resolve_api_key(&self) -> Option<String> {
@@ -1414,6 +1428,19 @@ impl MetricsStore {
         out.push_str(&format!(
             "amaraki_requests_total{{status=\"failed\"}} {}\n\n",
             summary.requests_failed
+        ));
+
+        out.push_str("# HELP amr_proxmox_update_success_total Total successful Proxmox hypervisor/VM updates\n");
+        out.push_str("# TYPE amr_proxmox_update_success_total counter\n");
+        out.push_str(&format!(
+            "amr_proxmox_update_success_total {}\n",
+            self.proxmox_update_success_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP amr_proxmox_update_failure_total Total failed or unreachable Proxmox hypervisor/VM updates\n");
+        out.push_str("# TYPE amr_proxmox_update_failure_total counter\n");
+        out.push_str(&format!(
+            "amr_proxmox_update_failure_total {}\n\n",
+            self.proxmox_update_failure_total.load(Ordering::Relaxed)
         ));
 
         out.push_str("# HELP amaraki_agents_spawned_total Total number of agent jobs spawned\n");

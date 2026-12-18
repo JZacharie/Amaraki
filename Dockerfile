@@ -30,7 +30,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Stage 5: Lightweight runtime image
 FROM debian:trixie-slim AS runner
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl openssh-client sshpass && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/amaraki /usr/local/bin/amaraki
 
 EXPOSE 3000
