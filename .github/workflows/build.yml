@@ -19,7 +19,7 @@ env:
 jobs:
   ci:
     name: Format, Clippy & Tests
-    runs-on: amaraki-runner
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -49,7 +49,7 @@ jobs:
     name: Build & Push Docker Image
     needs: ci
     if: github.event_name != 'pull_request'
-    runs-on: amaraki-runner
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
