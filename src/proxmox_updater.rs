@@ -1241,6 +1241,7 @@ mod tests {
             .iter()
             .any(|m| m.contains("Redémarrage imminent de l'hyperviseur Proxmox `192.168.0.50`")));
         assert!(msgs.iter().any(|m| m.contains("Fin du run")));
+        drop(msgs);
 
         // Verify Prometheus counters incremented
         let prom = metrics.to_prometheus_text("amaraki").await;
