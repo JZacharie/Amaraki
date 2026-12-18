@@ -23,6 +23,7 @@ mod mnemosyne;
 mod openobserve;
 mod orchestrator;
 mod otel;
+mod proxmox_updater;
 mod quota;
 mod routes;
 mod slack;
@@ -116,6 +117,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "ghcr.io/jzacharie/opencode:latest".to_string());
 
     let metrics = Arc::new(MetricsStore::new());
+
+    if std::env::args().any(|arg| arg == "--proxmox-update") {
+        info!("=== Exécution directe du job Proxmox & VM Update (--proxmox-update) ===");
+        match proxmox_updater::run_from_env(Some(&metrics)).await {
+            Ok(report) => {
+                info!(
+                    success = report.success_count,
+                    failure = report.failure_count,
+                    skipped = report.skipped_count,
+                    reboots = report.reboot_count,
+                    "Mise à jour Proxmox terminée"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                error!(error = %err, "Échec fatal de la mise à jour Proxmox");
+                return Err(err.into());
+            }
+        }
+    }
+
     let auth = Arc::new(AuthConfig::from_env());
 
     // Tentative de connexion au cluster Kubernetes
@@ -340,6 +362,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
+    // 1f. Route d'exécution manuelle Proxmox & VM Update (/api/proxmox/update protégée par auth)
+    let auth_proxmox_clone = auth.clone();
+    let metrics_proxmox_clone = metrics.clone();
+    let proxmox_routes = Router::new()
+        .route(
+            "/api/proxmox/update",
+            post(move || {
+                let m = metrics_proxmox_clone.clone();
+                async move {
+                    match proxmox_updater::run_from_env(Some(&m)).await {
+                        Ok(report) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "report": report })),
+                        ),
+                        Err(err) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+                        ),
+                    }
+                }
+            }),
+        )
+        .route_layer(middleware::from_fn(move |req, next| {
+            let auth = auth_proxmox_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }));
+
     // 2. Routes publiques & endpoints d'ingestion/métriques
     let public_routes = Router::new()
         .route("/health", get(|| async { "OK - Amaraki active" }))
@@ -351,6 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/metrics", get(web::prometheus_metrics_handler))
         .route("/api/reports", get(web::agent_reports_handler))
         .route("/api/jobs/running", get(web::running_jobs_handler))
+        .route("/api/jobs/recent", get(web::recent_jobs_handler))
         .route("/api/jobs/:job_id/logs", get(web::job_logs_handler))
         .route("/api/jobs/:job_id/stop", post(web::stop_job_handler))
         .route(
@@ -382,6 +432,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(trigger_routes)
         .merge(workflow_routes)
         .merge(orchestrator_routes)
+        .merge(proxmox_routes)
         .layer(middleware::from_fn(move |req, next| {
             let auth = auth_log_clone.clone();
             auth::access_log_middleware(auth, req, next)

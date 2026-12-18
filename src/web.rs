@@ -17,8 +17,7 @@ const AVATAR_AGENT_CODE_REVIEWER: &[u8] =
 const AVATAR_AGENT_DAILY_DIGEST: &[u8] = include_bytes!("../assets/avatars/agent-daily-digest.jpg");
 const AVATAR_AGENT_DEV_BACKEND: &[u8] = include_bytes!("../assets/avatars/agent-dev-backend.jpg");
 const AVATAR_AGENT_DEV_FRONTEND: &[u8] = include_bytes!("../assets/avatars/agent-dev-frontend.jpg");
-const AVATAR_AGENT_ISSUE_DELIVERY: &[u8] =
-    include_bytes!("../assets/avatars/agent-issue-delivery.jpg");
+const AVATAR_AGENT_ISHIKAWA: &[u8] = include_bytes!("../assets/avatars/agent-ishikawa.jpg");
 const AVATAR_AGENT_K8S_DIAGNOSTICIAN: &[u8] =
     include_bytes!("../assets/avatars/agent-k8s-diagnostician.jpg");
 const AVATAR_AGENT_KUSANAGI_TECH_SCOUT: &[u8] =
@@ -108,7 +107,7 @@ pub async fn agent_avatar_handler(Path(name): Path<String>) -> Response {
         "agent-daily-digest" => ("image/jpeg", AVATAR_AGENT_DAILY_DIGEST),
         "agent-dev-backend" => ("image/jpeg", AVATAR_AGENT_DEV_BACKEND),
         "agent-dev-frontend" => ("image/jpeg", AVATAR_AGENT_DEV_FRONTEND),
-        "agent-issue-delivery" => ("image/jpeg", AVATAR_AGENT_ISSUE_DELIVERY),
+        "agent-ishikawa" | "agent-issue-delivery" => ("image/jpeg", AVATAR_AGENT_ISHIKAWA),
         "agent-k8s-diagnostician" => ("image/jpeg", AVATAR_AGENT_K8S_DIAGNOSTICIAN),
         "agent-kusanagi-tech-scout" => ("image/jpeg", AVATAR_AGENT_KUSANAGI_TECH_SCOUT),
         "agent-product-owner" => ("image/jpeg", AVATAR_AGENT_PRODUCT_OWNER),
@@ -392,6 +391,69 @@ pub async fn running_jobs_handler(
     }
 
     jobs.sort_by_key(|j| std::cmp::Reverse(j.started_at));
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "count": jobs.len(),
+        "jobs": jobs
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RecentJobsQuery {
+    pub limit: Option<usize>,
+}
+
+/// Retourne l'historique récent des exécutions d'agents (en cours, terminés, échoués)
+/// pour permettre le suivi d'état et la lecture de logs depuis Togusa.
+pub async fn recent_jobs_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Query(query): Query<RecentJobsQuery>,
+) -> Response {
+    if !is_reports_authorized(&state.auth, &headers).await {
+        return unauthorized_response();
+    }
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let now = chrono::Utc::now();
+    let recents = state.metrics.get_recent_executions().await;
+
+    let jobs: Vec<serde_json::Value> = recents
+        .into_iter()
+        .take(limit)
+        .map(|exec| {
+            let status_str = match exec.status {
+                crate::metrics::ExecutionStatus::Running => "running",
+                crate::metrics::ExecutionStatus::Succeeded => "completed",
+                crate::metrics::ExecutionStatus::Failed => "failed",
+            };
+            let elapsed_secs = exec
+                .duration_secs
+                .map(|d| d.max(0.0).round() as u64)
+                .unwrap_or_else(|| {
+                    now.signed_duration_since(exec.started_at)
+                        .num_seconds()
+                        .max(0) as u64
+                });
+            serde_json::json!({
+                "job_id": exec.id,
+                "pod_name": exec.pod_name,
+                "agent_name": exec.agent_name,
+                "model": exec.model,
+                "channel": exec.channel,
+                "status": status_str,
+                "started_at": exec.started_at,
+                "completed_at": exec.completed_at,
+                "elapsed_secs": elapsed_secs,
+                "duration_secs": exec.duration_secs,
+                "is_real_success": exec.is_real_success,
+                "summary_note": exec.summary_note,
+                "issue": exec.issue,
+            })
+        })
+        .collect();
 
     Json(serde_json::json!({
         "status": "ok",
@@ -4694,8 +4756,8 @@ mod tests {
         state
             .metrics
             .record_agent_spawn(
-                "agent-issue-delivery-abc123",
-                "agent-issue-delivery",
+                "agent-ishikawa-abc123",
+                "agent-ishikawa",
                 "Gemini 4 Hydrogen (Medium)",
                 "api-v1-trigger",
                 "Traite JZacharie/Amaraki#30",
@@ -4704,7 +4766,7 @@ mod tests {
         state
             .metrics
             .set_execution_context(
-                "agent-issue-delivery-abc123",
+                "agent-ishikawa-abc123",
                 Some(crate::metrics::IssueContext {
                     repo: Some("JZacharie/Amaraki".to_string()),
                     number: Some(30),
@@ -4712,7 +4774,7 @@ mod tests {
                     title: None,
                     source: Some("jira-pr-validator".to_string()),
                 }),
-                Some("agent-issue-delivery-abc123-xyz".to_string()),
+                Some("agent-ishikawa-abc123-xyz".to_string()),
             )
             .await;
 
@@ -4773,8 +4835,8 @@ mod tests {
         assert_eq!(running_json["status"], "ok");
         assert_eq!(running_json["count"], 1);
         let job = &running_json["jobs"][0];
-        assert_eq!(job["job_id"], "agent-issue-delivery-abc123");
-        assert_eq!(job["pod_name"], "agent-issue-delivery-abc123-xyz");
+        assert_eq!(job["job_id"], "agent-ishikawa-abc123");
+        assert_eq!(job["pod_name"], "agent-ishikawa-abc123-xyz");
         assert_eq!(job["issue"]["repo"], "JZacharie/Amaraki");
         assert_eq!(job["issue"]["number"], 30);
         assert!(job["elapsed_secs"].is_u64());
@@ -4815,7 +4877,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_agent_avatar_handler_serves_jpg_svg_and_fallback() {
-        let jpg_resp = agent_avatar_handler(Path("agent-issue-delivery".to_string())).await;
+        let jpg_resp = agent_avatar_handler(Path("agent-ishikawa".to_string())).await;
         assert_eq!(jpg_resp.status(), StatusCode::OK);
         assert_eq!(
             jpg_resp.headers().get(header::CONTENT_TYPE).unwrap(),

@@ -2347,14 +2347,50 @@ def poll_once():
                     ts = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
                     ev_type = ev.get('type', '')
                     step = ev.get('step_index', '?')
+                    def _clip(val, limit=500):
+                        txt = ' '.join(str(val or '').split())
+                        return (txt[:limit] + '...') if len(txt) > limit else txt
+                    def _fmt_args(args):
+                        if not isinstance(args, dict) or not args:
+                            return ''
+                        picks = []
+                        for k in ('focus', 'CommandLine', 'command', 'Path', 'path', 'query', 'Role', 'TypeName', 'toolSummary'):
+                            if k in args and args[k]:
+                                picks.append(f'{k}={_clip(args[k], 160)}')
+                        if not picks and 'steps' in args and isinstance(args['steps'], list):
+                            cur = [s.get('title', '') for s in args['steps'] if isinstance(s, dict) and s.get('status') == 'in_progress']
+                            if cur:
+                                picks.append('in_progress=' + _clip(', '.join(cur), 140))
+                        if not picks:
+                            for k, v in list(args.items())[:2]:
+                                picks.append(f'{k}={_clip(v, 100)}')
+                        return ' | '.join(picks)
                     if ev_type == 'PLANNER_RESPONSE':
-                        tools = [tc.get('name', '?') for tc in (ev.get('tool_calls') or []) if isinstance(tc, dict)]
+                        thinking = ev.get('thinking') or ev.get('thought') or ev.get('reasoning') or ''
+                        if thinking and str(thinking).strip():
+                            print(f'[{ts}] [AGY_THINK] step={step} | {_clip(thinking, 600)}', flush=True)
+                        content = ev.get('content') or ''
+                        if content and str(content).strip():
+                            print(f'[{ts}] [AGY_MSG] step={step} | {_clip(content, 600)}', flush=True)
+                        raw_calls = [tc for tc in (ev.get('tool_calls') or []) if isinstance(tc, dict)]
+                        tools = [tc.get('name', '?') for tc in raw_calls]
                         tools_str = ','.join(tools) if tools else 'final-response'
                         i = int(ev.get('input_tokens') or 0)
                         c = int(ev.get('cache_read_tokens') or 0)
                         o = int(ev.get('output_tokens') or 0)
                         print(f'[{ts}] [AGY_STEP] step={step} | tools={tools_str} | in={i} cache={c} out={o}', flush=True)
+                        for tc in raw_calls:
+                            tname = tc.get('name', '?')
+                            targs = _fmt_args(tc.get('args'))
+                            if targs:
+                                print(f'[{ts}] [AGY_TOOL] step={step} | {tname}: {targs}', flush=True)
                         write_state(not tools)
+                    elif ev_type == 'GENERIC':
+                        ec = ev.get('exit_code')
+                        if ec is not None and ec != 0:
+                            err_txt = _clip(ev.get('content') or '', 300)
+                            print(f'[{ts}] [AGY_RESULT] step={step} | exit_code={ec} | {err_txt}', flush=True)
+                        write_state(False)
                     elif ev.get('error'):
                         print(f'[{ts}] [AGY_ERR] step={step} | {ev.get(\"error\")}', flush=True)
                         write_state(False)
@@ -6183,12 +6219,12 @@ Mission terminée avec succès.
             .current_dir(&wiki_clone)
             .args(["config", "user.name", "CI"]));
 
-        let agent_dir = wiki_clone.join("agents/agent-issue-delivery");
+        let agent_dir = wiki_clone.join("agents/agent-ishikawa");
         std::fs::create_dir_all(&agent_dir).unwrap();
         let mem_path = agent_dir.join("memory.md");
 
         let mut content = String::from(
-            "# L1 Core Memory — agent-issue-delivery\n\n\
+            "# L1 Core Memory — agent-ishikawa\n\n\
              ## Règles Invariantes & Pièges\n\
              - Toujours nettoyer amaraki-qa après validation.\n\
              - Toujours nettoyer amaraki-qa après validation.\n\n\
@@ -6219,7 +6255,7 @@ Mission terminée avec succès.
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("AGENT_GIT_REPOS", &repos_json)
-            .env("AGENT_NAME", "agent-issue-delivery")
+            .env("AGENT_NAME", "agent-ishikawa")
             .env("AMARAKI_JOB_ID", "job-compact-1")
             .output()
             .expect("python3 failed");

@@ -306,7 +306,12 @@ pub async fn dispatch_handler(
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             format!(
-                "Traite exclusivement l'issue {}#{}. Implémente la solution complète, exécute les tests locaux, valide en QA si applicable et ouvre une PR vers main avec \"Closes #{}\".",
+                "Traite exclusivement l'issue {}#{} (1 seule issue, aucune autre). \
+                 1) Explore le codebase, les critères d'acceptation et les impacts cross-repos avant de coder. \
+                 2) Planifie et implémente la feature E2E complète (Backend/API, Frontend/UI, Infra/Helm, Observabilité, Sécurité) sans simplification ni TODO/stub. \
+                 3) Écris et exécute tous les tests unitaires, d'intégration, E2E et linters du dépôt. \
+                 4) Déploie et valide en QA dans amaraki-qa (logs propres, zéro erreur), puis nettoie amaraki-qa. \
+                 5) Relis git diff, rebase sur origin/main si besoin et ouvre une PR vers main avec \"Closes #{}\" sans la merger.",
                 full_repo, payload.issue_number, payload.issue_number
             )
         });
