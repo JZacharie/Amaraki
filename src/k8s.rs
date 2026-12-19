@@ -304,11 +304,11 @@ pub async fn discover_all_agents(
     Ok(count)
 }
 
-/// Build an OpenCode provider entry for the local Ollama endpoint (`192.168.0.58:11434/v1`).
+/// Build an OpenCode provider entry for the local Ollama endpoint (`ollama.ollama.svc.cluster.local:11434/v1`).
 fn build_ollama_provider(model_id: &str) -> serde_json::Value {
     let ollama_key = std::env::var("OLLAMA_API_KEY").unwrap_or_else(|_| "ollama".to_string());
     let ollama_url = std::env::var("OLLAMA_BASE_URL")
-        .unwrap_or_else(|_| "http://192.168.0.58:11434/v1".to_string());
+        .unwrap_or_else(|_| "http://ollama.ollama.svc.cluster.local:11434/v1".to_string());
 
     json!({
         "name": "Ollama",
