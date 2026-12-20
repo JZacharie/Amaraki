@@ -463,6 +463,281 @@ pub async fn recent_jobs_handler(
     .into_response()
 }
 
+/// Retourne une carte synthétique live de l'activité des agents inspirée de Patchbay :
+/// nœuds par agent (`active`/`idle`/`degraded`), arêtes (`channel -> agent -> issue`),
+/// et synthèse tokens / ratio cache pour le suivi d'efficacité.
+pub async fn agents_live_map_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_reports_authorized(&state.auth, &headers).await {
+        return unauthorized_response();
+    }
+
+    let now = chrono::Utc::now();
+    let recents = state.metrics.get_recent_executions().await;
+
+    struct AgentAgg {
+        status: &'static str,
+        active_job_id: Option<String>,
+        model: String,
+        channel: String,
+        elapsed_secs: u64,
+        last_seen: chrono::DateTime<chrono::Utc>,
+        runs_count: u64,
+        failed_count: u64,
+        total_tokens: u64,
+        cache_read_tokens: u64,
+        issue: Option<crate::metrics::IssueContext>,
+        has_running: bool,
+        latest_failed: bool,
+    }
+
+    let mut agents: std::collections::BTreeMap<String, AgentAgg> =
+        std::collections::BTreeMap::new();
+    let mut edge_counts: std::collections::BTreeMap<(String, String, &'static str), u64> =
+        std::collections::BTreeMap::new();
+
+    let mut active_jobs: u64 = 0;
+    let mut recent_completed: u64 = 0;
+    let mut recent_failed: u64 = 0;
+    let mut total_tokens_observed: u64 = 0;
+    let mut total_cache_read_tokens: u64 = 0;
+    let mut duration_sum: f64 = 0.0;
+    let mut duration_count: u64 = 0;
+
+    for exec in recents {
+        let is_running = matches!(exec.status, crate::metrics::ExecutionStatus::Running);
+        let is_failed = matches!(exec.status, crate::metrics::ExecutionStatus::Failed);
+        match exec.status {
+            crate::metrics::ExecutionStatus::Running => active_jobs += 1,
+            crate::metrics::ExecutionStatus::Succeeded => recent_completed += 1,
+            crate::metrics::ExecutionStatus::Failed => recent_failed += 1,
+        }
+
+        if let Some(d) = exec.duration_secs {
+            if d >= 0.0 {
+                duration_sum += d;
+                duration_count += 1;
+            }
+        }
+
+        let (tok_total, tok_cache) = exec
+            .token_usage
+            .as_ref()
+            .filter(|t| t.available)
+            .map(|t| (t.total_tokens, t.cache_read_tokens))
+            .unwrap_or((0, 0));
+        total_tokens_observed = total_tokens_observed.saturating_add(tok_total);
+        total_cache_read_tokens = total_cache_read_tokens.saturating_add(tok_cache);
+
+        let elapsed = exec
+            .duration_secs
+            .map(|d| d.max(0.0).round() as u64)
+            .unwrap_or_else(|| {
+                now.signed_duration_since(exec.started_at)
+                    .num_seconds()
+                    .max(0) as u64
+            });
+
+        let chan_label = if exec.channel.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            exec.channel.clone()
+        };
+        *edge_counts
+            .entry((chan_label.clone(), exec.agent_name.clone(), "dispatch"))
+            .or_insert(0) += 1;
+
+        if let Some(ref issue) = exec.issue {
+            if let (Some(ref repo), Some(num)) = (&issue.repo, issue.number) {
+                let target = format!("{}#{}", repo, num);
+                *edge_counts
+                    .entry((exec.agent_name.clone(), target, "works_on"))
+                    .or_insert(0) += 1;
+            }
+        }
+
+        let last_seen = exec.completed_at.unwrap_or(exec.started_at);
+        let entry = agents
+            .entry(exec.agent_name.clone())
+            .or_insert_with(|| AgentAgg {
+                status: "idle",
+                active_job_id: None,
+                model: exec.model.clone(),
+                channel: chan_label.clone(),
+                elapsed_secs: elapsed,
+                last_seen,
+                runs_count: 0,
+                failed_count: 0,
+                total_tokens: 0,
+                cache_read_tokens: 0,
+                issue: exec.issue.clone(),
+                has_running: false,
+                latest_failed: is_failed,
+            });
+
+        entry.runs_count += 1;
+        if is_failed {
+            entry.failed_count += 1;
+        }
+        entry.total_tokens = entry.total_tokens.saturating_add(tok_total);
+        entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(tok_cache);
+
+        if is_running && !entry.has_running {
+            entry.has_running = true;
+            entry.active_job_id = Some(exec.id.clone());
+            entry.elapsed_secs = elapsed;
+            entry.model = exec.model.clone();
+            entry.channel = chan_label.clone();
+            if exec.issue.is_some() {
+                entry.issue = exec.issue.clone();
+            }
+        }
+        if last_seen > entry.last_seen {
+            entry.last_seen = last_seen;
+            entry.latest_failed = is_failed;
+        }
+        entry.status = if entry.has_running {
+            "active"
+        } else if entry.latest_failed {
+            "degraded"
+        } else {
+            "idle"
+        };
+    }
+
+    let nodes: Vec<serde_json::Value> = agents
+        .into_iter()
+        .map(|(name, agg)| {
+            serde_json::json!({
+                "agent_name": name,
+                "status": agg.status,
+                "active_job_id": agg.active_job_id,
+                "model": agg.model,
+                "channel": agg.channel,
+                "elapsed_secs": agg.elapsed_secs,
+                "last_seen": agg.last_seen,
+                "runs_count": agg.runs_count,
+                "failed_count": agg.failed_count,
+                "total_tokens": agg.total_tokens,
+                "cache_read_tokens": agg.cache_read_tokens,
+                "issue": agg.issue,
+            })
+        })
+        .collect();
+
+    let edges: Vec<serde_json::Value> = edge_counts
+        .into_iter()
+        .map(|((from, to, kind), count)| {
+            serde_json::json!({
+                "from": from,
+                "to": to,
+                "kind": kind,
+                "count": count,
+            })
+        })
+        .collect();
+
+    let cache_hit_ratio = if total_tokens_observed > 0 {
+        ((total_cache_read_tokens as f64 / total_tokens_observed as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
+    let avg_duration_secs = if duration_count > 0 {
+        ((duration_sum / duration_count as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "generated_at": now,
+        "summary": {
+            "total_agents": nodes.len(),
+            "active_jobs": active_jobs,
+            "recent_completed": recent_completed,
+            "recent_failed": recent_failed,
+            "total_tokens_observed": total_tokens_observed,
+            "total_cache_read_tokens": total_cache_read_tokens,
+            "cache_hit_ratio": cache_hit_ratio,
+            "avg_duration_secs": avg_duration_secs,
+        },
+        "nodes": nodes,
+        "edges": edges,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CodeGraphQuery {
+    pub max_chars: Option<usize>,
+}
+
+/// Construit et retourne un résumé compact de graphe de code pour `CODE_GRAPH_ROOT`
+/// (par défaut `.`), prêt à être injecté dans le contexte d'un agent de code.
+pub async fn code_graph_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Query(query): Query<CodeGraphQuery>,
+) -> Response {
+    if !is_reports_authorized(&state.auth, &headers).await {
+        return unauthorized_response();
+    }
+
+    let max_chars = query.max_chars.unwrap_or(4_000).clamp(500, 16_000);
+    let root = std::env::var("CODE_GRAPH_ROOT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ".".to_string());
+    let root_path = std::path::PathBuf::from(&root);
+    let options = crate::code_graph::CodeGraphOptions {
+        context_char_budget: max_chars,
+        ..Default::default()
+    };
+
+    let build_res = tokio::task::spawn_blocking(move || {
+        crate::code_graph::build_code_graph(&root_path, &options)
+    })
+    .await;
+
+    match build_res {
+        Ok(Ok(summary)) => {
+            let rendered_context = summary.render_context(max_chars);
+            Json(serde_json::json!({
+                "status": "ok",
+                "source": summary.source,
+                "files_scanned": summary.files_scanned,
+                "edges_count": summary.edges_count,
+                "languages": summary.languages,
+                "hot_files": summary.hot_files,
+                "edges": summary.edges,
+                "external_report_path": summary.external_report_path,
+                "savings": summary.savings,
+                "rendered_context": rendered_context,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "Impossible de construire le graphe de code",
+                "detail": err.to_string(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "Erreur interne de construction du graphe de code",
+                "detail": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
 /// Retourne les dernières lignes de logs du pod associé à un Job Amaraki,
 /// avec détection automatique du conteneur actif et masquage des secrets.
 pub async fn job_logs_handler(
@@ -4898,5 +5173,148 @@ mod tests {
             fallback_resp.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/png"
         );
+    }
+
+    #[tokio::test]
+    async fn test_agents_live_map_handler_aggregates_nodes_edges_and_tokens() {
+        let state = build_test_web_state().await;
+
+        state
+            .metrics
+            .record_agent_spawn(
+                "job-live-1",
+                "agent-ishikawa",
+                "gemini-helium",
+                "api-v1-trigger",
+                "Implement JZacharie/Amaraki#87",
+            )
+            .await;
+        state
+            .metrics
+            .record_agent_spawn(
+                "job-done-1",
+                "agent-kusanagi",
+                "gemini-helium",
+                "slack",
+                "Veille securite",
+            )
+            .await;
+        state
+            .metrics
+            .record_agent_completion("job-done-1", true, Some(42.0))
+            .await;
+        state
+            .metrics
+            .set_execution_token_usage(
+                "job-done-1",
+                crate::openobserve::TokenUsageSummary {
+                    available: true,
+                    input_tokens: 600,
+                    output_tokens: 200,
+                    cache_read_tokens: 200,
+                    total_tokens: 1000,
+                    source: "test".to_string(),
+                },
+            )
+            .await;
+
+        let app = Router::new()
+            .route("/api/agents/live-map", get(agents_live_map_handler))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // External unauthenticated request rejected
+        let unauth = client
+            .get(format!("{}/api/agents/live-map", base))
+            .header("X-Forwarded-For", "8.8.8.8")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Cluster-local request returns full Patchbay-style snapshot
+        let resp = client
+            .get(format!("{}/api/agents/live-map", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["summary"]["total_agents"], 2);
+        assert_eq!(body["summary"]["active_jobs"], 1);
+        assert_eq!(body["summary"]["recent_completed"], 1);
+        assert_eq!(body["summary"]["total_tokens_observed"], 1000);
+        assert_eq!(body["summary"]["total_cache_read_tokens"], 200);
+        assert_eq!(body["summary"]["cache_hit_ratio"], 0.2);
+
+        let nodes = body["nodes"].as_array().unwrap();
+        let ishikawa = nodes
+            .iter()
+            .find(|n| n["agent_name"] == "agent-ishikawa")
+            .unwrap();
+        assert_eq!(ishikawa["status"], "active");
+        assert_eq!(ishikawa["active_job_id"], "job-live-1");
+
+        let kusanagi = nodes
+            .iter()
+            .find(|n| n["agent_name"] == "agent-kusanagi")
+            .unwrap();
+        assert_eq!(kusanagi["status"], "idle");
+        assert_eq!(kusanagi["total_tokens"], 1000);
+
+        let edges = body["edges"].as_array().unwrap();
+        assert!(edges
+            .iter()
+            .any(|e| e["from"] == "api-v1-trigger" && e["to"] == "agent-ishikawa"));
+        assert!(edges
+            .iter()
+            .any(|e| e["from"] == "slack" && e["to"] == "agent-kusanagi"));
+    }
+
+    #[tokio::test]
+    async fn test_code_graph_handler_returns_bounded_summary() {
+        let state = build_test_web_state().await;
+        let app = Router::new()
+            .route("/api/code-graph", get(code_graph_handler))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // External unauthenticated request rejected
+        let unauth = client
+            .get(format!("{}/api/code-graph", base))
+            .header("X-Forwarded-For", "8.8.8.8")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Cluster-local request returns compact code graph summary
+        let resp = client
+            .get(format!("{}/api/code-graph?max_chars=1200", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+        assert!(body["files_scanned"].as_u64().unwrap_or(0) >= 1);
+        let ctx = body["rendered_context"].as_str().unwrap_or("");
+        assert!(!ctx.is_empty());
+        assert!(ctx.len() <= 1200);
     }
 }
