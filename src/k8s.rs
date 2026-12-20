@@ -1335,6 +1335,11 @@ async fn spawn_agent_job_internal(
         }
     })];
 
+    let (scratch_mounts, scratch_volumes) = build_agent_writable_scratch_mounts();
+    volume_mounts.extend(scratch_mounts);
+    volumes.extend(scratch_volumes);
+    inject_readonly_rootfs_env(&mut env_list);
+
     if needs_context_cm {
         volume_mounts.push(json!({
             "name": "agent-context",
@@ -1540,11 +1545,7 @@ async fn spawn_agent_job_internal(
                         "command": ["/bin/sh", "-c"],
                         "args": [build_agent_bootstrap_script()],
                         "resources": resources_spec,
-                        "securityContext": {
-                            "runAsNonRoot": true,
-                            "runAsUser": 1000,
-                            "allowPrivilegeEscalation": false
-                        },
+                        "securityContext": build_agent_container_security_context(),
                         "env": env_list,
                         "envFrom": env_from,
                         "volumeMounts": volume_mounts
@@ -1672,9 +1673,92 @@ pub fn build_agent_resources(maybe_config: Option<&AgentConfigMapData>) -> serde
     })
 }
 
+/// Retourne le `securityContext` durci appliqué au conteneur runner d'un Job agent.
+/// Conforme aux règles Kyverno `audit-amaraki-readonly-rootfs` et
+/// `audit-amaraki-capabilities-drop-all`.
+pub fn build_agent_container_security_context() -> serde_json::Value {
+    json!({
+        "runAsNonRoot": true,
+        "runAsUser": 1000,
+        "allowPrivilegeEscalation": false,
+        "readOnlyRootFilesystem": true,
+        "capabilities": {
+            "drop": ["ALL"]
+        }
+    })
+}
+
+/// Retourne les `volumeMounts` et volumes `emptyDir` explicites permettant aux
+/// conteneurs agents de fonctionner avec `readOnlyRootFilesystem: true` sans
+/// masquer les répertoires pré-installés dans `/home/developer` (`.rustup`,
+/// `.cargo`, `go`, `.bun`, `.local/bin`, `bin`, `.agents/skills`).
+pub fn build_agent_writable_scratch_mounts() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let entries: &[(&str, &str)] = &[
+        ("tmp", "/tmp"),
+        ("workspace", "/home/developer/workspace"),
+        ("cache", "/home/developer/.cache"),
+        ("opencode-config", "/home/developer/.config/opencode"),
+        ("antigravity-config", "/home/developer/.config/antigravity"),
+        ("gh-config", "/home/developer/.config/gh"),
+        ("gemini-antigravity", "/home/developer/.gemini/antigravity"),
+        (
+            "gemini-antigravity-cli",
+            "/home/developer/.gemini/antigravity-cli",
+        ),
+        ("gemini-config", "/home/developer/.gemini/config"),
+        ("keyrings", "/home/developer/.local/share/keyrings"),
+        ("opencode-share", "/home/developer/.local/share/opencode"),
+        ("opencode-state", "/home/developer/.local/state/opencode"),
+        ("ssh-config", "/home/developer/.ssh"),
+    ];
+
+    let mounts = entries
+        .iter()
+        .map(|(name, path)| {
+            json!({
+                "name": name,
+                "mountPath": path
+            })
+        })
+        .collect();
+    let volumes = entries
+        .iter()
+        .map(|(name, _)| {
+            json!({
+                "name": name,
+                "emptyDir": {}
+            })
+        })
+        .collect();
+
+    (mounts, volumes)
+}
+
+/// Injecte les variables d'environnement dirigeant les fichiers temporaires et
+/// la configuration Git/NPM vers les volumes `emptyDir` autorisés en écriture.
+pub fn inject_readonly_rootfs_env(env_list: &mut Vec<serde_json::Value>) {
+    let defaults = [
+        ("TMPDIR", "/tmp"),
+        ("GIT_CONFIG_GLOBAL", "/tmp/.gitconfig"),
+        ("GIT_CREDENTIALS_FILE", "/tmp/.git-credentials"),
+        ("NPM_CONFIG_CACHE", "/home/developer/.cache/npm"),
+    ];
+    for (key, value) in defaults {
+        let already_set = env_list
+            .iter()
+            .any(|e| e.get("name").and_then(|n| n.as_str()) == Some(key));
+        if !already_set {
+            env_list.push(json!({ "name": key, "value": value }));
+        }
+    }
+}
+
 /// Script de bootstrap exécuté par les Pods Jobs agents.
 pub fn build_agent_bootstrap_script() -> String {
     r#"
+export TMPDIR="${TMPDIR:-/tmp}"
+export GIT_CONFIG_GLOBAL="${GIT_CONFIG_GLOBAL:-/tmp/.gitconfig}"
+export GIT_CREDENTIALS_FILE="${GIT_CREDENTIALS_FILE:-/tmp/.git-credentials}"
 TS_START=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 SEC_START=$(date +%s)
 if [ -f /etc/agent/context/prompt.txt ]; then
@@ -1868,12 +1952,12 @@ if [ -n "$GIT_AUTH_TOKEN" ]; then
 import os, subprocess
 tok = os.environ.get('GITHUB_TOKEN') or ''
 if tok:
-    cred_path = os.path.expanduser('~/.git-credentials')
+    cred_path = os.environ.get('GIT_CREDENTIALS_FILE') or os.path.join(os.environ.get('TMPDIR', '/tmp'), '.git-credentials')
     cred_line = 'https://' + 'x-access-token:' + tok + '@github.com\n'
     with open(cred_path, 'w') as f:
         f.write(cred_line)
     os.chmod(cred_path, 0o600)
-    subprocess.run(['git', 'config', '--global', 'credential.helper', 'store'], check=False)
+    subprocess.run(['git', 'config', '--global', 'credential.helper', f'store --file={cred_path}'], check=False)
     instead_key = 'url.' + 'https://' + 'x-access-token:' + tok + '@github.com/' + '.insteadOf'
     subprocess.run(['git', 'config', '--global', instead_key, 'git@github.com:'], check=False)
 " 2>/dev/null || true
@@ -1979,7 +2063,11 @@ def sync_repo(r):
             skills_dir = os.path.join(target_dir, '.agents', 'skills')
         if os.path.exists(skills_dir) and os.path.isdir(skills_dir):
             dest_skills = os.path.join(home, '.agents', 'skills')
-            os.makedirs(dest_skills, exist_ok=True)
+            try:
+                os.makedirs(dest_skills, exist_ok=True)
+            except OSError:
+                dest_skills = os.path.join(workspace, '.agents', 'skills')
+                os.makedirs(dest_skills, exist_ok=True)
             for item in os.listdir(skills_dir):
                 s_src = os.path.join(skills_dir, item)
                 s_dst = os.path.join(dest_skills, item)
@@ -1987,8 +2075,11 @@ def sync_repo(r):
                     try:
                         os.symlink(s_src, s_dst)
                         logs.append(f'  [SKILL] Lié avec succès : {item}')
-                    except Exception:
-                        shutil.copytree(s_src, s_dst, dirs_exist_ok=True)
+                    except OSError:
+                        try:
+                            shutil.copytree(s_src, s_dst, dirs_exist_ok=True)
+                        except OSError:
+                            logs.append(f'  [SKILL] Ignoré (FS lecture seule) : {item}')
 
         # 2. Découverte d'instructions spécifiques au repo
         for prompt_name in ['instructions.md', 'prompt.txt', 'system_prompt.md', 'powers.md']:
@@ -2033,7 +2124,7 @@ fi
 if [ -n "$AGENT_SKILLS" ]; then
   TS_SKILL=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   echo "[$TS_SKILL] [SKILLS_INIT] 🧩 Import des skills spécifiés ($AGENT_SKILLS)..."
-  mkdir -p ~/.agents/skills ~/.config/opencode/skills
+  mkdir -p ~/.agents/skills ~/.config/opencode/skills 2>/dev/null || true
   python3 -c "
 import os, shutil, subprocess
 from collections import defaultdict
@@ -6423,5 +6514,104 @@ Mission terminée avec succès.
             decision.reason.as_deref(),
             Some("fallback_disabled_by_policy")
         );
+    }
+
+    #[test]
+    fn test_agent_container_security_context_enforces_readonly_rootfs_and_drop_all() {
+        let sc = build_agent_container_security_context();
+        assert_eq!(sc["runAsNonRoot"], true);
+        assert_eq!(sc["runAsUser"], 1000);
+        assert_eq!(sc["allowPrivilegeEscalation"], false);
+        assert_eq!(sc["readOnlyRootFilesystem"], true);
+        assert_eq!(sc["capabilities"]["drop"], json!(["ALL"]));
+    }
+
+    #[test]
+    fn test_agent_writable_scratch_mounts_are_complete_and_unique() {
+        let (mounts, volumes) = build_agent_writable_scratch_mounts();
+        assert_eq!(mounts.len(), volumes.len());
+        assert!(!mounts.is_empty());
+
+        let mut mount_names = std::collections::HashSet::new();
+        let mut mount_paths = std::collections::HashSet::new();
+        let mut vol_names = std::collections::HashSet::new();
+
+        for m in &mounts {
+            let name = m["name"].as_str().expect("mount name must be string");
+            let path = m["mountPath"].as_str().expect("mountPath must be string");
+            assert!(mount_names.insert(name), "duplicate mount name: {name}");
+            assert!(mount_paths.insert(path), "duplicate mountPath: {path}");
+            assert_ne!(
+                path, "/home/developer",
+                "must not shadow /home/developer pre-baked toolchains"
+            );
+        }
+
+        for v in &volumes {
+            let name = v["name"].as_str().expect("volume name must be string");
+            assert!(vol_names.insert(name), "duplicate volume name: {name}");
+            assert!(
+                v.get("emptyDir").is_some(),
+                "scratch volume {name} must be emptyDir"
+            );
+        }
+        assert_eq!(mount_names, vol_names);
+
+        for required in [
+            "/tmp",
+            "/home/developer/workspace",
+            "/home/developer/.cache",
+            "/home/developer/.config/opencode",
+            "/home/developer/.config/antigravity",
+            "/home/developer/.config/gh",
+            "/home/developer/.gemini/antigravity",
+            "/home/developer/.gemini/antigravity-cli",
+            "/home/developer/.gemini/config",
+            "/home/developer/.local/share/keyrings",
+            "/home/developer/.local/share/opencode",
+            "/home/developer/.local/state/opencode",
+            "/home/developer/.ssh",
+        ] {
+            assert!(
+                mount_paths.contains(required),
+                "missing writable scratch mount for {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inject_readonly_rootfs_env_preserves_overrides() {
+        let mut envs = vec![json!({ "name": "TMPDIR", "value": "/custom-tmp" })];
+        inject_readonly_rootfs_env(&mut envs);
+
+        let find_val = |name: &str| -> Option<&str> {
+            envs.iter()
+                .find(|e| e["name"] == name)
+                .and_then(|e| e["value"].as_str())
+        };
+        assert_eq!(find_val("TMPDIR"), Some("/custom-tmp"));
+        assert_eq!(find_val("GIT_CONFIG_GLOBAL"), Some("/tmp/.gitconfig"));
+        assert_eq!(
+            find_val("GIT_CREDENTIALS_FILE"),
+            Some("/tmp/.git-credentials")
+        );
+        assert_eq!(
+            find_val("NPM_CONFIG_CACHE"),
+            Some("/home/developer/.cache/npm")
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_script_supports_readonly_rootfs_git_paths() {
+        let script = build_agent_bootstrap_script();
+        assert!(script.contains("export TMPDIR=\"${TMPDIR:-/tmp}\""));
+        assert!(
+            script.contains("export GIT_CONFIG_GLOBAL=\"${GIT_CONFIG_GLOBAL:-/tmp/.gitconfig}\"")
+        );
+        assert!(script.contains(
+            "export GIT_CREDENTIALS_FILE=\"${GIT_CREDENTIALS_FILE:-/tmp/.git-credentials}\""
+        ));
+        assert!(script.contains("store --file={cred_path}"));
+        assert!(script.contains("except OSError:"));
     }
 }
