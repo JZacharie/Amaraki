@@ -2009,7 +2009,7 @@ if [ -n "$AGENT_GIT_REPOS" ]; then
   TS_GIT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
   echo "[$TS_GIT] [GIT_REPOS_INIT] 📂 Initialisation des dépôts Git configurés..."
 
-  python3 -c "
+  python3 - <<'PYEOF_GIT'
 import os, json, subprocess, shutil
 from concurrent.futures import ThreadPoolExecutor
 
@@ -2118,7 +2118,7 @@ if valid_repos:
         for out in pool.map(sync_repo, valid_repos):
             if out:
                 print(out)
-"
+PYEOF_GIT
 fi
 
 if [ -n "$AGENT_SKILLS" ]; then
@@ -2187,7 +2187,7 @@ fi
 
 # Injection des instructions / systemPrompt pour les agents Antigravity CLI
 if [ "$AGENT_ENGINE" = "antigravity" ] || [ "$AGENT_ENGINE" = "agy" ] || [ "$AGENT_ENGINE" = "google" ] || echo "${AGENT_NAME:-}" | grep -qiE "antigravity|google"; then
-  python3 -c "
+  python3 - <<'PYEOF_PROMPT'
 import os, json
 cfg_path = os.environ.get('AGENT_CONFIG_PATH', '/etc/agent/agent.json')
 prompt = ''
@@ -2218,7 +2218,7 @@ if prompt:
     for fn in ['AGENTS.md', 'GEMINI.md']:
         with open(os.path.join(ws, fn), 'w', encoding='utf-8') as f:
             f.write(prompt)
-" 2>/dev/null || true
+PYEOF_PROMPT
 fi
 
 SEC_EXEC=$(date +%s)
@@ -3541,10 +3541,24 @@ pub struct AgentMissionAnalysis {
 }
 
 pub fn analyze_agent_mission_result(raw_logs: &str, k8s_succeeded: bool) -> AgentMissionAnalysis {
-    let lower = raw_logs.to_lowercase();
+    let exec_section = raw_logs
+        .split_once("[AGENT_EXEC]")
+        .map(|(_, after)| after)
+        .unwrap_or(raw_logs);
+    let filtered_exec: String = exec_section
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.contains("[AGY_TOOL]")
+                && !trimmed.contains("[SKILLS_INSTALL]")
+                && !trimmed.contains("[SKILLS_CACHE]")
+                && !trimmed.starts_with("⚠️ Avertissement")
+                && !trimmed.contains("[AGENT_COMPLETED]")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower = filtered_exec.to_lowercase();
     let has_missing_tool_signal = lower.contains("could not resolve host")
-        || lower.contains("no such file or directory")
-        || lower.contains("failed to run command")
         || lower.contains("impossible d'accéder")
         || lower.contains("aucun client")
         || lower.contains("pas d'outil")
@@ -6613,5 +6627,56 @@ Mission terminée avec succès.
         ));
         assert!(script.contains("store --file={cred_path}"));
         assert!(script.contains("except OSError:"));
+    }
+
+    #[test]
+    fn test_analyze_agent_mission_ignores_skills_install_enoent_before_exec() {
+        let logs = "\
+[2026-12-21T05:13:14Z] [SKILLS_INIT] Import des skills
+[SKILLS_INSTALL] Installation groupée depuis obra/superpowers : systematic-debugging
+⚠️ Avertissement : échec de l import groupé depuis obra/superpowers: ✗ systematic-debugging → Antigravity: ENOENT: no such file or directory, mkdir '/home/developer/.agents/skills/systematic-debugging'
+[2026-12-21T05:13:16Z] [AGENT_EXEC] Execution d'Antigravity CLI (agy)...
+PR ouverte : https://github.com/JZacharie/jo3/pull/412
+[2026-12-21T05:19:34Z] [AGENT_COMPLETED] Fin d'exécution
+";
+        let analysis = analyze_agent_mission_result(logs, true);
+        assert!(analysis.is_real_success);
+        assert_eq!(analysis.summary_note, "Mission accomplie avec succès");
+    }
+
+    #[test]
+    fn test_analyze_agent_mission_ignores_generic_no_such_file_and_tool_lines() {
+        let logs = "\
+[2026-12-21T05:13:16Z] [AGENT_EXEC] Execution d'Antigravity CLI (agy)...
+[2026-12-21T05:13:32Z] [AGY_TOOL] step=1 | run_command: CommandLine=\"grep 'connection refused' logs\"
+ls: /tmp/missing: No such file or directory
+Mission terminée avec succès.
+[2026-12-21T05:19:34Z] [AGENT_COMPLETED] Fin d'exécution
+";
+        let analysis = analyze_agent_mission_result(logs, true);
+        assert!(analysis.is_real_success);
+    }
+
+    #[test]
+    fn test_analyze_agent_mission_flags_real_missing_mcp_signal() {
+        let logs = "\
+[2026-12-21T05:13:16Z] [AGENT_EXEC] Execution d'Antigravity CLI (agy)...
+Impossible d'accéder au serveur MCP openobserve : outils MCP absents.
+[2026-12-21T05:14:00Z] [AGENT_COMPLETED] Fin d'exécution
+";
+        let analysis = analyze_agent_mission_result(logs, true);
+        assert!(!analysis.is_real_success);
+        assert!(analysis.summary_note.contains("outils ou serveurs MCP"));
+    }
+
+    #[test]
+    fn test_analyze_agent_mission_flags_k8s_failure() {
+        let logs = "[AGENT_EXEC]\nError: model 'qwen4:35b-a3b' not found\n";
+        let analysis = analyze_agent_mission_result(logs, false);
+        assert!(!analysis.is_real_success);
+        assert_eq!(
+            analysis.summary_note,
+            "Échec d'exécution du Job (processus terminé en erreur)"
+        );
     }
 }
