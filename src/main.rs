@@ -21,6 +21,8 @@ mod k8s;
 mod memories;
 mod metrics;
 mod mnemosyne;
+mod model_catalog;
+mod model_selector_ui;
 mod openobserve;
 mod orchestrator;
 mod otel;
@@ -215,6 +217,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let model_catalog = Arc::new(model_catalog::ModelCatalogService::from_env());
+
     let mut trigger_state_inner = routes::trigger::TriggerState::new(
         k8s_client.clone(),
         namespace.clone(),
@@ -225,7 +229,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mnemosyne_client.clone(),
     );
     trigger_state_inner.orchestrator = Some(orchestrator_service.clone());
+    trigger_state_inner.model_catalog = Some(model_catalog.clone());
     let trigger_state = Arc::new(trigger_state_inner);
+
+    let model_api_state = Arc::new(routes::models::ModelApiState {
+        catalog: model_catalog.clone(),
+        trigger: trigger_state.clone(),
+    });
 
     let orchestrator_api_state = Arc::new(routes::orchestrator::OrchestratorApiState {
         orchestrator: orchestrator_service.clone(),
@@ -296,6 +306,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let protected_routes = Router::new()
         .route("/", get(web::dashboard_html_handler))
         .route("/dashboard", get(web::dashboard_html_handler))
+        .route(
+            "/models",
+            get(model_selector_ui::model_selector_html_handler),
+        )
+        .route(
+            "/issues/:id/model-selector",
+            get(model_selector_ui::model_selector_html_handler),
+        )
         .route("/api/dashboard/stats", get(web::dashboard_stats_handler))
         .route("/api/agents/:name/config", get(web::agent_config_handler))
         .route(
@@ -344,6 +362,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             require_auth_middleware(auth, req, next)
         }),
     );
+
+    // 1c-bis. Routes du catalogue de modèles & pré-calcul de coût (/api/v1/models, /api/v1/issue/:id/*)
+    let auth_models_clone = auth.clone();
+    let model_routes = routes::models::router(model_api_state).route_layer(middleware::from_fn(
+        move |req, next| {
+            let auth = auth_models_clone.clone();
+            require_auth_middleware(auth, req, next)
+        },
+    ));
 
     // 1d. Routes AI-DLC Workflows & Bolts (/api/v1/workflows protégées par authentification)
     let auth_wf_clone = auth.clone();
@@ -433,6 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(protected_routes)
         .merge(agent_registry_routes)
         .merge(trigger_routes)
+        .merge(model_routes)
         .merge(workflow_routes)
         .merge(orchestrator_routes)
         .merge(proxmox_routes)
