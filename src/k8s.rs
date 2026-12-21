@@ -1319,6 +1319,16 @@ async fn spawn_agent_job_internal(
         .filter(|&secs| secs > 0)
         .unwrap_or(3600);
 
+    // Align opencode's internal `timeout "$RUN_TIMEOUT"` with activeDeadlineSeconds
+    // (keeping 60s headroom for GIT_PUSH_CHECK) instead of falling back to 240s.
+    let has_agent_timeout = env_list
+        .iter()
+        .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("AGENT_TIMEOUT"));
+    if !has_agent_timeout {
+        let run_timeout = (active_deadline_seconds - 60).max(240);
+        env_list.push(json!({ "name": "AGENT_TIMEOUT", "value": run_timeout.to_string() }));
+    }
+
     // Force l'architecture des Jobs pilotés par Amaraki (amd64 par défaut).
     let node_selector = agent_node_selector();
     let affinity = build_agent_affinity();
