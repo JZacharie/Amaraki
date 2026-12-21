@@ -90,6 +90,7 @@ pub struct TriggerState {
     pub rate_limiter: Arc<RateLimiter>,
     pub sim_completion_delay: Duration,
     pub orchestrator: Option<Arc<OrchestratorService>>,
+    pub model_catalog: Option<Arc<crate::model_catalog::ModelCatalogService>>,
 }
 
 impl TriggerState {
@@ -116,6 +117,7 @@ impl TriggerState {
             )),
             sim_completion_delay: Duration::from_secs(2),
             orchestrator: None,
+            model_catalog: None,
         }
     }
 }
@@ -240,6 +242,30 @@ pub async fn trigger_handler(
     let effective_prompt = build_effective_prompt(&payload);
     let issue_ctx =
         crate::metrics::extract_issue_context(payload.context.as_ref(), &effective_prompt);
+
+    if let (Some(ref catalog), Some(ref ctx)) = (&state.model_catalog, &issue_ctx) {
+        if let Some(num) = ctx.number {
+            let catalog_clone = catalog.clone();
+            let metrics_clone = state.metrics.clone();
+            let issue_id = num.to_string();
+            let precalc_req = crate::model_catalog::PrecalcRequest {
+                repo: ctx.repo.clone(),
+                title: ctx.title.clone(),
+                body: Some(instruction_trimmed.to_string()),
+                url: ctx.url.clone(),
+                labels: Vec::new(),
+                refresh: false,
+            };
+            tokio::spawn(async move {
+                if let Ok((_, elapsed)) = catalog_clone
+                    .get_or_compute_precalc(&issue_id, &precalc_req, Some("auto-trigger"))
+                    .await
+                {
+                    metrics_clone.record_precalc_duration(elapsed);
+                }
+            });
+        }
+    }
 
     // Verrou par dépôt Git (1 agent actif max par repo) si un contexte repo est détecté
     let repo_reservation =

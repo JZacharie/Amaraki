@@ -1,0 +1,53 @@
+{
+  "version": "1.0",
+  "models": [
+    {
+      "id": "antigravity-helium-medium",
+      "name": "Antigravity Helium – Medium",
+      "provider": "antigravity",
+      "model_id": "gemini-helium-medium",
+      "default_agent": "agent-ishikawa",
+      "tier": "balanced-fast",
+      "description": "Fast, cost-effective cloud agent model for routine bug fixes, CI triage, and scoped features.",
+      "base_token_cost": 42000,
+      "cost_per_1k_tokens_usd": 0.0012,
+      "base_est_time_secs": 180,
+      "complexity": "Low",
+      "max_concurrent_tasks": 6,
+      "memory_mb": 2048,
+      "cpu_request": "500m"
+    },
+    {
+      "id": "antigravity-neon-medium",
+      "name": "Antigravity Neon – Medium",
+      "provider": "antigravity",
+      "model_id": "gemini-neon-medium",
+      "default_agent": "agent-ishikawa",
+      "tier": "balanced-deep",
+      "description": "Higher-reasoning cloud agent model suited for multi-file refactors, architecture changes, and tricky incidents.",
+      "base_token_cost": 68000,
+      "cost_per_1k_tokens_usd": 0.0028,
+      "base_est_time_secs": 300,
+      "complexity": "Medium",
+      "max_concurrent_tasks": 4,
+      "memory_mb": 3072,
+      "cpu_request": "1000m"
+    },
+    {
+      "id": "opencode-strata",
+      "name": "OpenCode with Strata",
+      "provider": "strata",
+      "model_id": "strata/auto",
+      "default_agent": "opencode-cluster-remediator",
+      "tier": "local-flagship",
+      "description": "Most capable locally hosted model via OpenCode + Strata. Ideal for complex, privacy-sensitive, or long-running remediations with zero external API token spend.",
+      "base_token_cost": 95000,
+      "cost_per_1k_tokens_usd": 0.0,
+      "base_est_time_secs": 420,
+      "complexity": "High",
+      "max_concurrent_tasks": 2,
+      "memory_mb": 8192,
+      "cpu_request": "2000m"
+    }
+  ]
+}

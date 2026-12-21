@@ -450,6 +450,10 @@ pub struct MetricsStore {
     agents_spawned_total: AtomicU64,
     proxmox_update_success_total: AtomicU64,
     proxmox_update_failure_total: AtomicU64,
+    precalc_executions_total: AtomicU64,
+    precalc_duration_micros: AtomicU64,
+    agent_launch_success_total: Arc<RwLock<HashMap<String, u64>>>,
+    agent_launch_failure_total: Arc<RwLock<HashMap<String, u64>>>,
     agent_stats: Arc<RwLock<HashMap<String, AgentStats>>>,
     model_stats: Arc<RwLock<HashMap<String, ModelStats>>>,
     tool_stats: Arc<RwLock<HashMap<String, ToolStats>>>,
@@ -508,6 +512,10 @@ impl MetricsStore {
             agents_spawned_total: AtomicU64::new(0),
             proxmox_update_success_total: AtomicU64::new(0),
             proxmox_update_failure_total: AtomicU64::new(0),
+            precalc_executions_total: AtomicU64::new(0),
+            precalc_duration_micros: AtomicU64::new(0),
+            agent_launch_success_total: Arc::new(RwLock::new(HashMap::new())),
+            agent_launch_failure_total: Arc::new(RwLock::new(HashMap::new())),
             agent_stats: Arc::new(RwLock::new(HashMap::new())),
             model_stats: Arc::new(RwLock::new(HashMap::new())),
             tool_stats: Arc::new(RwLock::new(HashMap::new())),
@@ -531,6 +539,29 @@ impl MetricsStore {
     pub fn record_proxmox_update_failure(&self) {
         self.proxmox_update_failure_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_precalc_duration(&self, duration_secs: f64) {
+        self.precalc_executions_total
+            .fetch_add(1, Ordering::Relaxed);
+        let micros = (duration_secs.max(0.0) * 1_000_000.0).round() as u64;
+        self.precalc_duration_micros
+            .store(micros, Ordering::Relaxed);
+    }
+
+    pub async fn record_agent_launch(&self, model: &str, success: bool) {
+        let key = if model.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            model.trim().to_string()
+        };
+        if success {
+            let mut map = self.agent_launch_success_total.write().await;
+            *map.entry(key).or_insert(0) += 1;
+        } else {
+            let mut map = self.agent_launch_failure_total.write().await;
+            *map.entry(key).or_insert(0) += 1;
+        }
     }
 
     fn resolve_api_key(&self) -> Option<String> {
@@ -1519,6 +1550,46 @@ impl MetricsStore {
                 "amaraki_tool_calls_total{{tool=\"{}\"}} {}\n",
                 tool.tool_name, tool.invocations
             ));
+        }
+        out.push('\n');
+
+        let precalc_secs =
+            self.precalc_duration_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        out.push_str("# HELP precalc_duration_seconds Last issue model cost pre-calculation duration in seconds\n");
+        out.push_str("# TYPE precalc_duration_seconds gauge\n");
+        out.push_str(&format!("precalc_duration_seconds {:.6}\n", precalc_secs));
+        out.push_str(
+            "# HELP precalc_executions_total Total issue model cost pre-calculations executed\n",
+        );
+        out.push_str("# TYPE precalc_executions_total counter\n");
+        out.push_str(&format!(
+            "precalc_executions_total {}\n\n",
+            self.precalc_executions_total.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP agent_launch_success_total Total successful agent launches triggered via model selector\n");
+        out.push_str("# TYPE agent_launch_success_total counter\n");
+        {
+            let launches = self.agent_launch_success_total.read().await;
+            for (model, count) in launches.iter() {
+                out.push_str(&format!(
+                    "agent_launch_success_total{{model=\"{}\"}} {}\n",
+                    model.replace('"', "\\\""),
+                    count
+                ));
+            }
+        }
+        out.push_str("# HELP agent_launch_failure_total Total failed agent launches triggered via model selector\n");
+        out.push_str("# TYPE agent_launch_failure_total counter\n");
+        {
+            let failures = self.agent_launch_failure_total.read().await;
+            for (model, count) in failures.iter() {
+                out.push_str(&format!(
+                    "agent_launch_failure_total{{model=\"{}\"}} {}\n",
+                    model.replace('"', "\\\""),
+                    count
+                ));
+            }
         }
         out.push('\n');
 
