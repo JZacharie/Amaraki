@@ -17,6 +17,8 @@ mod auth;
 mod capabilities;
 mod code_graph;
 mod dragonfly;
+#[allow(dead_code)]
+mod engagement_lead;
 mod gatekeeper;
 mod k8s;
 mod memories;
@@ -27,6 +29,8 @@ mod model_selector_ui;
 mod openobserve;
 mod orchestrator;
 mod otel;
+#[allow(dead_code)]
+mod postmortem_ld;
 mod proxmox_updater;
 mod quota;
 mod routes;
