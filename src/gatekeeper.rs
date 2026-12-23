@@ -1,3 +1,4 @@
+use crate::dragonfly::DragonflyClient;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,9 +18,13 @@ pub struct PendingValidation {
     pub created_at: DateTime<Utc>,
 }
 
+const GATEKEEPER_REDIS_PREFIX: &str = "amaraki:gatekeeper:pending:";
+const GATEKEEPER_PENDING_TTL_SECS: u64 = 3600;
+
 #[derive(Clone)]
 pub struct GatekeeperStore {
     pending: Arc<RwLock<HashMap<String, PendingValidation>>>,
+    dragonfly: Option<DragonflyClient>,
     http_client: reqwest::Client,
     whisper_url: String,
     whisper_api_key: Option<String>,
@@ -69,8 +74,17 @@ impl GatekeeperStore {
             );
         }
 
+        let dragonfly = DragonflyClient::from_env();
+        if dragonfly.is_some() {
+            info!(
+                "[GATEKEEPER] 🐉 Persistance état court terme Dragonfly activée (TTL={}s)",
+                GATEKEEPER_PENDING_TTL_SECS
+            );
+        }
+
         Self {
             pending: Arc::new(RwLock::new(HashMap::new())),
+            dragonfly,
             http_client: reqwest::Client::new(),
             whisper_url,
             whisper_api_key,
@@ -87,16 +101,40 @@ impl GatekeeperStore {
     }
 
     pub async fn get_pending(&self, key: &str) -> Option<PendingValidation> {
-        let lock = self.pending.read().await;
-        lock.get(key).cloned()
+        if let Some(val) = self.pending.read().await.get(key).cloned() {
+            return Some(val);
+        }
+        if let Some(ref df) = self.dragonfly {
+            let rkey = format!("{}{}", GATEKEEPER_REDIS_PREFIX, key);
+            if let Some(raw) = df.get(&rkey).await {
+                if let Ok(parsed) = serde_json::from_str::<PendingValidation>(&raw) {
+                    self.pending
+                        .write()
+                        .await
+                        .insert(key.to_string(), parsed.clone());
+                    return Some(parsed);
+                }
+            }
+        }
+        None
     }
 
     pub async fn set_pending(&self, key: String, val: PendingValidation) {
+        if let Some(ref df) = self.dragonfly {
+            let rkey = format!("{}{}", GATEKEEPER_REDIS_PREFIX, key);
+            if let Ok(raw) = serde_json::to_string(&val) {
+                df.set_ex(&rkey, &raw, GATEKEEPER_PENDING_TTL_SECS).await;
+            }
+        }
         let mut lock = self.pending.write().await;
         lock.insert(key, val);
     }
 
     pub async fn remove_pending(&self, key: &str) -> Option<PendingValidation> {
+        if let Some(ref df) = self.dragonfly {
+            let rkey = format!("{}{}", GATEKEEPER_REDIS_PREFIX, key);
+            df.del(&rkey).await;
+        }
         let mut lock = self.pending.write().await;
         lock.remove(key)
     }

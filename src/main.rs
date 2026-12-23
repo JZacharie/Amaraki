@@ -16,6 +16,7 @@ use tracing::{error, info, info_span, warn, Instrument};
 mod auth;
 mod capabilities;
 mod code_graph;
+mod dragonfly;
 mod gatekeeper;
 mod k8s;
 mod memories;
@@ -30,6 +31,8 @@ mod proxmox_updater;
 mod quota;
 mod routes;
 mod slack;
+#[allow(dead_code)]
+mod talent_broker;
 mod tts;
 mod web;
 mod webhook;
