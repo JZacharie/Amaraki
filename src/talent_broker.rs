@@ -27,17 +27,85 @@ pub struct MissionContractPlan {
     pub ttl_seconds: u64,
 }
 
+/// Frugality tier used by Skills Factory to right-size LLM selection and token budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrugalityTier {
+    Small,
+    Medium,
+    Frontier,
+}
+
 impl MissionContractPlan {
     /// Resolves the isolated Kubernetes execution namespace from the mission sensitivity level.
     pub fn execution_namespace(&self) -> &'static str {
         resolve_squad_namespace(&self.sensitivity_level)
     }
+
+    /// Strict contract validation gate (T-P2-05): rejects missing identity, invalid sensitivity,
+    /// missing positive FinOps budget cap, or unversioned Skills Factory references.
+    #[allow(dead_code)]
+    pub fn validate(&self) -> Result<(), String> {
+        if self.mission_id.trim().is_empty() {
+            return Err("mission_id must be non-empty".into());
+        }
+        if self.actor_name.trim().is_empty() || self.competency_slug.trim().is_empty() {
+            return Err("actor_name and competency_slug must be non-empty".into());
+        }
+        if !matches!(
+            self.sensitivity_level.trim().to_ascii_lowercase().as_str(),
+            "low"
+                | "medium"
+                | "high"
+                | "critical"
+                | "public"
+                | "standard"
+                | "sensitive"
+                | "confidential"
+        ) {
+            return Err(format!(
+                "invalid sensitivity_level '{}'",
+                self.sensitivity_level
+            ));
+        }
+        match self.budget_usd {
+            Some(b) if b.is_finite() && b > 0.0 => {}
+            _ => return Err("budget_usd must be a positive finite FinOps cap".into()),
+        }
+        for skill in &self.injected_skills {
+            let Some((name, ver)) = skill.split_once('@') else {
+                return Err(format!(
+                    "skill '{}' must be version-pinned (name@x.y.z)",
+                    skill
+                ));
+            };
+            if name.trim().is_empty() || ver.trim().is_empty() {
+                return Err(format!("skill '{}' has empty name or version", skill));
+            }
+        }
+        Ok(())
+    }
+
+    /// Selects the frugal model tier right-sized for the mission complexity (T-P2-07).
+    pub fn recommended_frugality_tier(&self) -> FrugalityTier {
+        if self.execution_namespace() == SQUAD_NS_SENSITIVE {
+            return FrugalityTier::Medium;
+        }
+        if self.injected_skills.len() <= 2 && self.budget_usd.unwrap_or(0.0) <= 1.0 {
+            FrugalityTier::Small
+        } else if self.budget_usd.unwrap_or(0.0) <= 5.0 {
+            FrugalityTier::Medium
+        } else {
+            FrugalityTier::Frontier
+        }
+    }
 }
 
-/// Maps sensitivity (`low|medium|high|critical`) to its isolated execution namespace.
+/// Maps sensitivity (`low|medium|high|critical` or Section 9 `public|standard|sensitive|confidential`)
+/// to its isolated execution namespace.
 pub fn resolve_squad_namespace(sensitivity_level: &str) -> &'static str {
     match sensitivity_level.trim().to_ascii_lowercase().as_str() {
-        "high" | "critical" => SQUAD_NS_SENSITIVE,
+        "high" | "critical" | "sensitive" | "confidential" => SQUAD_NS_SENSITIVE,
         _ => SQUAD_NS_STANDARD,
     }
 }
@@ -86,6 +154,7 @@ pub fn build_ephemeral_contract_configmap(
         "competency": plan.competency_slug,
         "sensitivity_level": plan.sensitivity_level,
         "execution_namespace": plan.execution_namespace(),
+        "frugality_tier": plan.recommended_frugality_tier(),
         "skills": plan.injected_skills,
         "applied_rule_ids": plan.applied_rule_ids,
         "mcp": mcp_map,
@@ -274,8 +343,48 @@ mod tests {
     fn test_resolve_squad_namespace() {
         assert_eq!(resolve_squad_namespace("low"), SQUAD_NS_STANDARD);
         assert_eq!(resolve_squad_namespace("medium"), SQUAD_NS_STANDARD);
+        assert_eq!(resolve_squad_namespace("public"), SQUAD_NS_STANDARD);
+        assert_eq!(resolve_squad_namespace("standard"), SQUAD_NS_STANDARD);
         assert_eq!(resolve_squad_namespace("high"), SQUAD_NS_SENSITIVE);
         assert_eq!(resolve_squad_namespace("critical"), SQUAD_NS_SENSITIVE);
+        assert_eq!(resolve_squad_namespace("sensitive"), SQUAD_NS_SENSITIVE);
+        assert_eq!(resolve_squad_namespace("confidential"), SQUAD_NS_SENSITIVE);
+    }
+
+    #[test]
+    fn test_mission_contract_validation_and_frugality_tier() {
+        let mut plan = MissionContractPlan {
+            mission_id: "M-104".to_string(),
+            actor_name: "antigravity-dev".to_string(),
+            actor_id: Some(1),
+            competency_slug: "rust-backend".to_string(),
+            competency_id: Some(2),
+            title: "Small lint fix".to_string(),
+            sensitivity_level: "standard".to_string(),
+            injected_skills: vec!["ruff-lint@1.0.0".to_string()],
+            allowed_mcps: vec![],
+            applied_rule_ids: vec![],
+            budget_usd: Some(0.5),
+            ttl_seconds: 900,
+        };
+        assert!(plan.validate().is_ok());
+        assert_eq!(plan.recommended_frugality_tier(), FrugalityTier::Small);
+
+        // Missing budget cap rejected (T-P2-05)
+        plan.budget_usd = None;
+        assert!(plan.validate().is_err());
+        plan.budget_usd = Some(0.5);
+
+        // Unversioned skill rejected
+        plan.injected_skills = vec!["ruff-lint".to_string()];
+        assert!(plan.validate().is_err());
+        plan.injected_skills = vec!["ruff-lint@1.0.0".to_string()];
+
+        // Sensitive namespace forces at least Medium tier
+        plan.sensitivity_level = "sensitive".to_string();
+        assert!(plan.validate().is_ok());
+        assert_eq!(plan.execution_namespace(), SQUAD_NS_SENSITIVE);
+        assert_eq!(plan.recommended_frugality_tier(), FrugalityTier::Medium);
     }
 
     #[test]
