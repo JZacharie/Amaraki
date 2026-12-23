@@ -304,8 +304,105 @@ pub async fn discover_all_agents(
     Ok(count)
 }
 
-/// Build an OpenCode provider entry for the local Ollama endpoint (`ollama.ollama.svc.cluster.local:11434/v1`).
+/// Default Pylos LLM Router gateway endpoint (Zero-Bypass Phase 1 — Amaraki#95).
+pub const DEFAULT_PYLOS_BASE_URL: &str = "http://pylos.pylos.svc.cluster.local:3000/v1";
+
+/// Returns the Pylos OpenAI-compatible gateway base URL (normalized to end with `/v1`).
+pub fn resolve_pylos_gateway_url() -> String {
+    let raw = std::env::var("PYLOS_BASE_URL")
+        .or_else(|_| std::env::var("PYLOS_URL"))
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PYLOS_BASE_URL.to_string());
+
+    if raw.ends_with("/v1") {
+        raw
+    } else {
+        format!("{}/v1", raw)
+    }
+}
+
+/// Returns whether direct LLM bypass (outside Pylos) is explicitly allowed.
+/// Defaults to `false` (Zero-Bypass enforced by default).
+fn allow_direct_llm_bypass() -> bool {
+    std::env::var("ALLOW_DIRECT_LLM_BYPASS")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Resolves the Pylos Virtual Key placeholder or mission-scoped key.
+fn resolve_pylos_api_key(mission_key: Option<&str>) -> String {
+    if let Some(k) = mission_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return k.to_string();
+    }
+    std::env::var("PYLOS_MISSION_KEY")
+        .or_else(|_| std::env::var("PYLOS_API_KEY"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "${PYLOS_API_KEY}".to_string())
+}
+
+/// Builds the `secretKeyRef` env var for `PYLOS_API_KEY` so Specialist Pods authenticate to Pylos
+/// without baking any static credential into the Job manifest.
+pub fn build_pylos_api_key_env() -> serde_json::Value {
+    let secret_name = std::env::var("PYLOS_CREDENTIALS_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "amaraki-auth-credentials".to_string());
+    let key_name = std::env::var("PYLOS_API_KEY_SECRET_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "PYLOS_API_KEY".to_string());
+
+    json!({
+        "name": "PYLOS_API_KEY",
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": secret_name,
+                "key": key_name,
+                "optional": true
+            }
+        }
+    })
+}
+
+/// Build an OpenCode provider entry routed through the Pylos LLM Router (Zero-Bypass).
+fn build_pylos_provider(
+    display_name: &str,
+    model_id: &str,
+    mission_key: Option<&str>,
+) -> serde_json::Value {
+    let base_url = resolve_pylos_gateway_url();
+    let api_key = resolve_pylos_api_key(mission_key);
+
+    json!({
+        "name": display_name,
+        "npm": "@ai-sdk/openai-compatible",
+        "options": {
+            "baseURL": base_url,
+            "apiKey": api_key,
+            "timeout": 300000,
+            "headerTimeout": 300000,
+            "chunkTimeout": 300000
+        },
+        "models": {
+            model_id: {
+                "id": model_id,
+                "name": model_id,
+                "tool_call": true,
+                "temperature": true
+            }
+        }
+    })
+}
+
+/// Build an OpenCode provider entry for Ollama models (routed through Pylos by default).
 fn build_ollama_provider(model_id: &str) -> serde_json::Value {
+    if !allow_direct_llm_bypass() {
+        return build_pylos_provider("Ollama", model_id, None);
+    }
     let ollama_key = std::env::var("OLLAMA_API_KEY").unwrap_or_else(|_| "ollama".to_string());
     let ollama_url = std::env::var("OLLAMA_BASE_URL")
         .unwrap_or_else(|_| "http://ollama.ollama.svc.cluster.local:11434/v1".to_string());
@@ -331,11 +428,13 @@ fn build_ollama_provider(model_id: &str) -> serde_json::Value {
     })
 }
 
-/// Build an OpenCode provider entry for the local Lemonade / llama-cpp endpoint.
+/// Build an OpenCode provider entry for llama-cpp / Lemonade models (routed through Pylos by default).
 fn build_llama_cpp_provider(model_id: &str) -> serde_json::Value {
+    if !allow_direct_llm_bypass() {
+        return build_pylos_provider("Llama-CPP", model_id, None);
+    }
     let llama_key = std::env::var("LLAMA_API_KEY").unwrap_or_else(|_| "sk-local".to_string());
-    let llama_url = std::env::var("LLAMA_BASE_URL")
-        .unwrap_or_else(|_| "http://192.168.0.58:13305/v1".to_string());
+    let llama_url = std::env::var("LLAMA_BASE_URL").unwrap_or_else(|_| resolve_pylos_gateway_url());
 
     json!({
         "name": "Llama-CPP",
@@ -1151,15 +1250,22 @@ async fn spawn_agent_job_internal(
                     }
                 }
             });
+        } else if model.starts_with("pylos/") {
+            let model_id = model.trim_start_matches("pylos/");
+            opencode_config["model"] = json!(format!("pylos/{}", model_id));
+            opencode_config["provider"] = json!({
+                "pylos": build_pylos_provider("Pylos", model_id, None)
+            });
         } else if model.starts_with("strata/") {
             let model_id = model.trim_start_matches("strata/");
-            let strata_key =
-                std::env::var("STRATA_API_KEY").unwrap_or_else(|_| "sk-strata-local".to_string());
-            let strata_url = std::env::var("STRATA_BASE_URL")
-                .unwrap_or_else(|_| "http://192.168.0.58:8081/v1".to_string());
-
-            opencode_config["provider"] = json!({
-                "strata": {
+            let strata_provider = if !allow_direct_llm_bypass() {
+                build_pylos_provider("Strata", model_id, None)
+            } else {
+                let strata_key = std::env::var("STRATA_API_KEY")
+                    .unwrap_or_else(|_| "sk-strata-local".to_string());
+                let strata_url = std::env::var("STRATA_BASE_URL")
+                    .unwrap_or_else(|_| resolve_pylos_gateway_url());
+                json!({
                     "name": "Strata",
                     "npm": "@ai-sdk/openai-compatible",
                     "options": {
@@ -1171,7 +1277,11 @@ async fn spawn_agent_job_internal(
                             "name": model_id
                         }
                     }
-                },
+                })
+            };
+
+            opencode_config["provider"] = json!({
+                "strata": strata_provider,
                 "llama-cpp": build_llama_cpp_provider("Qwen3.5-9B-GGUF")
             });
             env_list.push(
@@ -1194,6 +1304,21 @@ async fn spawn_agent_job_internal(
             opencode_config["provider"] = json!({
                 "ollama": build_ollama_provider(model_id)
             });
+        }
+
+        // Injection de l'URL Pylos (LLM Router Zero-Bypass) & de la clé via secretKeyRef
+        let pylos_url = resolve_pylos_gateway_url();
+        if !env_list
+            .iter()
+            .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("PYLOS_URL"))
+        {
+            env_list.push(json!({ "name": "PYLOS_URL", "value": pylos_url }));
+        }
+        if !env_list
+            .iter()
+            .any(|e| e.get("name").and_then(|n| n.as_str()) == Some("PYLOS_API_KEY"))
+        {
+            env_list.push(build_pylos_api_key_env());
         }
 
         // Injection de l'URL Mnemosyne RAG par défaut pour tous les agents
@@ -6688,5 +6813,36 @@ Impossible d'accéder au serveur MCP openobserve : outils MCP absents.
             analysis.summary_note,
             "Échec d'exécution du Job (processus terminé en erreur)"
         );
+    }
+
+    #[test]
+    fn test_pylos_zero_bypass_routes_providers_through_pylos_gateway() {
+        let ollama = build_ollama_provider("qwen4:35b-a3b");
+        let llama = build_llama_cpp_provider("Qwen3.5-9B-GGUF");
+        let pylos = build_pylos_provider("Pylos", "gemini-2.5-flash", Some("sk-pylos-mission-42"));
+
+        let expected = resolve_pylos_gateway_url();
+        assert_eq!(ollama["options"]["baseURL"], expected);
+        assert_eq!(llama["options"]["baseURL"], expected);
+        assert_eq!(pylos["options"]["baseURL"], expected);
+        assert_eq!(pylos["options"]["apiKey"], "sk-pylos-mission-42");
+        assert!(
+            !ollama["options"]["baseURL"]
+                .as_str()
+                .unwrap()
+                .contains("192.168.0.58"),
+            "Direct LAN IP bypass must not be used by default"
+        );
+    }
+
+    #[test]
+    fn test_build_pylos_api_key_env_uses_secret_key_ref() {
+        let env = build_pylos_api_key_env();
+        assert_eq!(env["name"], "PYLOS_API_KEY");
+        assert_eq!(
+            env["valueFrom"]["secretKeyRef"]["name"],
+            "amaraki-auth-credentials"
+        );
+        assert_eq!(env["valueFrom"]["secretKeyRef"]["key"], "PYLOS_API_KEY");
     }
 }
