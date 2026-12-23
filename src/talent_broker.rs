@@ -44,6 +44,7 @@ impl MissionContractPlan {
 
     /// Strict contract validation gate (T-P2-05): rejects missing identity, invalid sensitivity,
     /// missing positive FinOps budget cap, or unversioned Skills Factory references.
+    #[allow(dead_code)]
     pub fn validate(&self) -> Result<(), String> {
         if self.mission_id.trim().is_empty() {
             return Err("mission_id must be non-empty".into());
@@ -153,6 +154,7 @@ pub fn build_ephemeral_contract_configmap(
         "competency": plan.competency_slug,
         "sensitivity_level": plan.sensitivity_level,
         "execution_namespace": plan.execution_namespace(),
+        "frugality_tier": plan.recommended_frugality_tier(),
         "skills": plan.injected_skills,
         "applied_rule_ids": plan.applied_rule_ids,
         "mcp": mcp_map,
