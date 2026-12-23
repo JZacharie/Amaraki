@@ -17,7 +17,6 @@ mod auth;
 mod capabilities;
 mod code_graph;
 mod dragonfly;
-#[allow(dead_code)]
 mod engagement_lead;
 mod gatekeeper;
 mod k8s;
@@ -29,13 +28,11 @@ mod model_selector_ui;
 mod openobserve;
 mod orchestrator;
 mod otel;
-#[allow(dead_code)]
 mod postmortem_ld;
 mod proxmox_updater;
 mod quota;
 mod routes;
 mod slack;
-#[allow(dead_code)]
 mod talent_broker;
 mod tts;
 mod web;
@@ -397,6 +394,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
+    // 1e-bis. Routes Talent Broker, Engagement Lead, BMAD & Post-Mortem L&D
+    let auth_talent_clone = auth.clone();
+    let talent_routes = routes::talent::router(routes::talent::TalentApiState::from_env())
+        .route_layer(middleware::from_fn(move |req, next| {
+            let auth = auth_talent_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }));
+
     // 1f. Route d'exécution manuelle Proxmox & VM Update (/api/proxmox/update protégée par auth)
     let auth_proxmox_clone = auth.clone();
     let metrics_proxmox_clone = metrics.clone();
@@ -470,6 +475,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(model_routes)
         .merge(workflow_routes)
         .merge(orchestrator_routes)
+        .merge(talent_routes)
         .merge(proxmox_routes)
         .layer(middleware::from_fn(move |req, next| {
             let auth = auth_log_clone.clone();

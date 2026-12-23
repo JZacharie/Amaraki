@@ -33,6 +33,7 @@ impl BmadStage {
         )
     }
 
+    #[allow(dead_code)]
     pub fn next_on_approval(self) -> Option<Self> {
         match self {
             Self::InterviewBmad => Some(Self::FactoryPlanification),
@@ -47,6 +48,7 @@ impl BmadStage {
 }
 
 /// Output of Software Factory Loop 1 (Planification) sent back to the BMAD object for arbitrage.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanningImpactReport {
     pub mission_id: String,
