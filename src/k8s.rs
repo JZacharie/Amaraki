@@ -3980,29 +3980,214 @@ pub fn select_pod_log_container(pod: &Pod) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodLogResult {
+    pub pod_name: Option<String>,
+    pub container: Option<String>,
+    pub logs: String,
+    pub waiting_reason: Option<String>,
+    pub waiting_message: Option<String>,
+}
+
+/// Sélectionne le pod le plus récent d'un Job (en privilégiant la date de création la plus récente).
+pub fn select_latest_pod(pods: Vec<Pod>) -> Option<Pod> {
+    pods.into_iter().max_by(|a, b| {
+        let ta = a.metadata.creation_timestamp.as_ref().map(|t| t.0);
+        let tb = b.metadata.creation_timestamp.as_ref().map(|t| t.0);
+        ta.cmp(&tb)
+    })
+}
+
+/// Détermine si le conteneur cible du pod est encore en attente de démarrage
+/// (ex: `ContainerCreating`, `PodInitializing`, `ImagePullBackOff`, `Pending`/`Unschedulable`).
+/// Retourne `Some((reason, optional_message))` si `pods.logs()` ne peut pas encore lire de logs.
+pub fn pod_container_waiting_state(
+    pod: &Pod,
+    container_name: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let status = pod.status.as_ref()?;
+
+    if let Some(statuses) = status.container_statuses.as_ref() {
+        let target = match container_name {
+            Some(name) => statuses.iter().find(|cs| cs.name == name),
+            None => statuses.first(),
+        };
+        if let Some(cs) = target {
+            if let Some(waiting) = cs.state.as_ref().and_then(|st| st.waiting.as_ref()) {
+                // Si le conteneur n'a jamais démarré (restart_count == 0), l'API Kubernetes
+                // rejette systématiquement /log avec 400 BadRequest ("is waiting to start").
+                if cs.restart_count == 0 {
+                    let reason = waiting
+                        .reason
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| "ContainerCreating".to_string());
+                    let detail = waiting.message.clone().filter(|m| !m.trim().is_empty());
+                    return Some((reason, detail));
+                }
+            }
+            return None;
+        }
+    }
+
+    // Vérifier les initContainers si le conteneur principal n'a pas encore de statut
+    if let Some(init_statuses) = status.init_container_statuses.as_ref() {
+        for cs in init_statuses {
+            if let Some(waiting) = cs.state.as_ref().and_then(|st| st.waiting.as_ref()) {
+                let reason = waiting
+                    .reason
+                    .clone()
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "PodInitializing".to_string());
+                let detail = waiting.message.clone().filter(|m| !m.trim().is_empty());
+                return Some((reason, detail));
+            }
+            if cs
+                .state
+                .as_ref()
+                .and_then(|st| st.running.as_ref())
+                .is_some()
+            {
+                return Some((
+                    "PodInitializing".to_string(),
+                    Some(format!(
+                        "Init container \"{}\" en cours d'exécution",
+                        cs.name
+                    )),
+                ));
+            }
+        }
+    }
+
+    // Pod en phase Pending sans container_statuses encore peuplés (scheduling en cours ou impossible)
+    if status.phase.as_deref() == Some("Pending") {
+        if let Some(conditions) = status.conditions.as_ref() {
+            if let Some(unscheduled) = conditions
+                .iter()
+                .find(|c| c.type_ == "PodScheduled" && c.status == "False")
+            {
+                let reason = unscheduled
+                    .reason
+                    .clone()
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "Pending".to_string());
+                let detail = unscheduled.message.clone().filter(|m| !m.trim().is_empty());
+                return Some((reason, detail));
+            }
+        }
+        return Some(("Pending".to_string(), None));
+    }
+
+    None
+}
+
+/// Détecte une erreur API Kubernetes 400 `container "..." in pod "..." is waiting to start: <reason>`
+/// (ex: race condition entre `pods.list` et `pods.logs`, ou `CrashLoopBackOff` sans conteneur courant).
+pub fn extract_waiting_reason_from_kube_error(
+    err: &kube::Error,
+) -> Option<(String, Option<String>)> {
+    if let kube::Error::Api(ae) = err {
+        if ae.code == 400 && ae.message.contains("is waiting to start") {
+            let reason = ae
+                .message
+                .split_once("is waiting to start:")
+                .map(|(_, after)| after.trim())
+                .filter(|r| !r.is_empty())
+                .unwrap_or("ContainerCreating")
+                .to_string();
+            return Some((reason, None));
+        }
+    }
+    None
+}
+
+/// Formate un message lisible pour l'UI lorsque le conteneur du Job n'a pas encore démarré.
+pub fn format_waiting_logs_message(
+    pod_name: Option<&str>,
+    container: Option<&str>,
+    reason: &str,
+    detail: Option<&str>,
+) -> String {
+    let target = match (container, pod_name) {
+        (Some(c), Some(p)) => format!("du conteneur \"{}\" sur le pod \"{}\"", c, p),
+        (None, Some(p)) => format!("du pod \"{}\"", p),
+        (Some(c), None) => format!("du conteneur \"{}\"", c),
+        (None, None) => "du pod".to_string(),
+    };
+    let mut lines = vec![format!(
+        "⏳ En attente du démarrage {} ({})...",
+        target, reason
+    )];
+    if let Some(msg) = detail.map(str::trim).filter(|m| !m.is_empty()) {
+        lines.push(format!("Détail : {}", msg));
+    }
+    lines.push(
+        "Les logs apparaîtront automatiquement dès que le conteneur sera démarré.".to_string(),
+    );
+    lines.join("\n")
+}
+
 pub async fn get_job_pod_logs_with_options(
     client: &kube::Client,
     ns: &str,
     job_name: &str,
     tail_lines: i64,
-) -> Result<(Option<String>, Option<String>, String), kube::Error> {
+) -> Result<PodLogResult, kube::Error> {
     let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
     let lp = ListParams::default().labels(&format!("job-name={}", job_name));
     let pod_list = pods.list(&lp).await?;
 
-    if let Some(pod) = pod_list.items.into_iter().next() {
+    if let Some(pod) = select_latest_pod(pod_list.items) {
         let container = select_pod_log_container(&pod);
-        if let Some(pod_name) = pod.metadata.name {
+        if let Some(pod_name) = pod.metadata.name.clone() {
+            if let Some((reason, detail)) = pod_container_waiting_state(&pod, container.as_deref())
+            {
+                return Ok(PodLogResult {
+                    pod_name: Some(pod_name),
+                    container,
+                    logs: String::new(),
+                    waiting_reason: Some(reason),
+                    waiting_message: detail,
+                });
+            }
+
             let log_params = LogParams {
                 container: container.clone(),
                 tail_lines: Some(tail_lines.clamp(1, 5000)),
                 ..Default::default()
             };
-            let logs = pods.logs(&pod_name, &log_params).await?;
-            return Ok((Some(pod_name), container, logs));
+            match pods.logs(&pod_name, &log_params).await {
+                Ok(logs) => {
+                    return Ok(PodLogResult {
+                        pod_name: Some(pod_name),
+                        container,
+                        logs,
+                        waiting_reason: None,
+                        waiting_message: None,
+                    });
+                }
+                Err(err) => {
+                    if let Some((reason, detail)) = extract_waiting_reason_from_kube_error(&err) {
+                        return Ok(PodLogResult {
+                            pod_name: Some(pod_name),
+                            container,
+                            logs: String::new(),
+                            waiting_reason: Some(reason),
+                            waiting_message: detail,
+                        });
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
-    Ok((None, None, String::new()))
+    Ok(PodLogResult {
+        pod_name: None,
+        container: None,
+        logs: String::new(),
+        waiting_reason: None,
+        waiting_message: None,
+    })
 }
 
 pub async fn get_job_pod_logs(
@@ -4010,8 +4195,8 @@ pub async fn get_job_pod_logs(
     ns: &str,
     job_name: &str,
 ) -> Result<String, kube::Error> {
-    let (_, _, logs) = get_job_pod_logs_with_options(client, ns, job_name, 250).await?;
-    Ok(logs)
+    let res = get_job_pod_logs_with_options(client, ns, job_name, 250).await?;
+    Ok(res.logs)
 }
 
 /// Parse une quantité mémoire Kubernetes (ex: "256Mi", "1Gi", "1024Ki", "512000000") en octets.
@@ -6844,5 +7029,170 @@ Impossible d'accéder au serveur MCP openobserve : outils MCP absents.
             "amaraki-auth-credentials"
         );
         assert_eq!(env["valueFrom"]["secretKeyRef"]["key"], "PYLOS_API_KEY");
+    }
+
+    #[test]
+    fn test_pod_container_waiting_state_detects_container_creating() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "agent-daily-digest-a026c337-tkqmz" },
+            "spec": { "containers": [{ "name": "opencode-agent" }] },
+            "status": {
+                "phase": "Pending",
+                "containerStatuses": [{
+                    "name": "opencode-agent",
+                    "ready": false,
+                    "restartCount": 0,
+                    "image": "ghcr.io/jzacharie/opencode-agent:latest",
+                    "imageID": "",
+                    "state": {
+                        "waiting": {
+                            "reason": "ContainerCreating"
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            pod_container_waiting_state(&pod, Some("opencode-agent")),
+            Some(("ContainerCreating".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn test_pod_container_waiting_state_detects_image_pull_backoff_with_detail() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "agent-test-1" },
+            "spec": { "containers": [{ "name": "opencode-agent" }] },
+            "status": {
+                "phase": "Pending",
+                "containerStatuses": [{
+                    "name": "opencode-agent",
+                    "ready": false,
+                    "restartCount": 0,
+                    "image": "ghcr.io/jzacharie/opencode-agent:missing",
+                    "imageID": "",
+                    "state": {
+                        "waiting": {
+                            "reason": "ImagePullBackOff",
+                            "message": "Back-off pulling image"
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            pod_container_waiting_state(&pod, Some("opencode-agent")),
+            Some((
+                "ImagePullBackOff".to_string(),
+                Some("Back-off pulling image".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn test_pod_container_waiting_state_detects_pending_unschedulable_and_init_container() {
+        let unschedulable: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "agent-pending-1" },
+            "spec": { "containers": [{ "name": "opencode-agent" }] },
+            "status": {
+                "phase": "Pending",
+                "conditions": [{
+                    "type": "PodScheduled",
+                    "status": "False",
+                    "reason": "Unschedulable",
+                    "message": "0/3 nodes are available: insufficient memory."
+                }]
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            pod_container_waiting_state(&unschedulable, Some("opencode-agent")),
+            Some((
+                "Unschedulable".to_string(),
+                Some("0/3 nodes are available: insufficient memory.".to_string())
+            ))
+        );
+
+        let running_pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "agent-running-1" },
+            "spec": { "containers": [{ "name": "opencode-agent" }] },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "opencode-agent",
+                    "ready": true,
+                    "restartCount": 0,
+                    "image": "ghcr.io/jzacharie/opencode-agent:latest",
+                    "imageID": "sha256:abc",
+                    "state": {
+                        "running": { "startedAt": "2026-12-30T05:00:00Z" }
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            pod_container_waiting_state(&running_pod, Some("opencode-agent")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_waiting_reason_from_kube_error() {
+        let err = kube::Error::Api(kube::error::ErrorResponse {
+            status: "Failure".to_string(),
+            message: "container \"opencode-agent\" in pod \"agent-daily-digest-a026c337-tkqmz\" is waiting to start: ContainerCreating".to_string(),
+            reason: "BadRequest".to_string(),
+            code: 400,
+        });
+        assert_eq!(
+            extract_waiting_reason_from_kube_error(&err),
+            Some(("ContainerCreating".to_string(), None))
+        );
+
+        let other_err = kube::Error::Api(kube::error::ErrorResponse {
+            status: "Failure".to_string(),
+            message: "pods \"missing\" not found".to_string(),
+            reason: "NotFound".to_string(),
+            code: 404,
+        });
+        assert_eq!(extract_waiting_reason_from_kube_error(&other_err), None);
+    }
+
+    #[test]
+    fn test_select_latest_pod_and_format_waiting_message() {
+        let older: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "agent-job-old",
+                "creationTimestamp": "2026-12-30T05:00:00Z"
+            }
+        }))
+        .unwrap();
+        let newer: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "agent-job-new",
+                "creationTimestamp": "2026-12-30T05:05:00Z"
+            }
+        }))
+        .unwrap();
+
+        let selected = select_latest_pod(vec![older, newer]).unwrap();
+        assert_eq!(selected.metadata.name.as_deref(), Some("agent-job-new"));
+
+        let msg = format_waiting_logs_message(
+            Some("agent-daily-digest-a026c337-tkqmz"),
+            Some("opencode-agent"),
+            "ContainerCreating",
+            None,
+        );
+        assert!(msg.contains("opencode-agent"));
+        assert!(msg.contains("agent-daily-digest-a026c337-tkqmz"));
+        assert!(msg.contains("ContainerCreating"));
     }
 }
