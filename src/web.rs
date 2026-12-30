@@ -766,9 +766,9 @@ pub async fn job_logs_handler(
         match crate::k8s::get_job_pod_logs_with_options(client, &state.namespace, &job_id, tail)
             .await
         {
-            Ok((pod_name, container, raw_logs)) => {
+            Ok(pod_logs) => {
                 let exec = state.metrics.get_execution(&job_id).await;
-                if pod_name.is_none() && exec.is_none() {
+                if pod_logs.pod_name.is_none() && exec.is_none() {
                     return (
                         StatusCode::NOT_FOUND,
                         Json(serde_json::json!({
@@ -778,18 +778,40 @@ pub async fn job_logs_handler(
                     )
                         .into_response();
                 }
-                let effective_logs = if raw_logs.is_empty() {
+                if let Some(ref reason) = pod_logs.waiting_reason {
+                    let waiting_text = crate::k8s::format_waiting_logs_message(
+                        pod_logs.pod_name.as_deref(),
+                        pod_logs.container.as_deref(),
+                        reason,
+                        pod_logs.waiting_message.as_deref(),
+                    );
+                    let redacted = crate::k8s::redact_secrets(&waiting_text);
+                    let lines: Vec<&str> = redacted.lines().collect();
+                    return Json(serde_json::json!({
+                        "status": "ok",
+                        "pod_status": "waiting",
+                        "waiting_reason": reason,
+                        "job_id": job_id,
+                        "pod_name": pod_logs.pod_name,
+                        "container": pod_logs.container,
+                        "tail": tail,
+                        "logs": redacted,
+                        "lines": lines
+                    }))
+                    .into_response();
+                }
+                let effective_logs = if pod_logs.logs.is_empty() {
                     exec.and_then(|e| e.report_output).unwrap_or_default()
                 } else {
-                    raw_logs
+                    pod_logs.logs
                 };
                 let redacted = crate::k8s::redact_secrets(&effective_logs);
                 let lines: Vec<&str> = redacted.lines().collect();
                 return Json(serde_json::json!({
                     "status": "ok",
                     "job_id": job_id,
-                    "pod_name": pod_name,
-                    "container": container,
+                    "pod_name": pod_logs.pod_name,
+                    "container": pod_logs.container,
                     "tail": tail,
                     "logs": redacted,
                     "lines": lines
