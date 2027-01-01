@@ -902,6 +902,9 @@ mod tests {
             window_24h: sample_window(20_000_000, 20_000_000),
             recent_429_errors: primary_429,
             google_quota: None,
+            needs_reauth: false,
+            reauth_reason: None,
+            reauth_detected_at: None,
         }];
 
         let mut recommended = Some("primary@example.com".to_string());
@@ -923,6 +926,9 @@ mod tests {
                 window_24h: sample_window(20_000_000, 20_000_000),
                 recent_429_errors: 0,
                 google_quota: None,
+                needs_reauth: false,
+                reauth_reason: None,
+                reauth_detected_at: None,
             });
             if primary_429 > 0 {
                 recommended = Some("fallback@example.com".to_string());
@@ -937,6 +943,7 @@ mod tests {
             recommended_account: recommended,
             recommended_role,
             accounts,
+            reauth_required_accounts: vec![],
             limits: QuotaLimits {
                 quota_5h_tokens: 5_000_000,
                 quota_24h_tokens: 20_000_000,

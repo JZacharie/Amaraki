@@ -2450,7 +2450,11 @@ gemini_exhausted = False
 sonnet_exhausted = False
 has_sonnet_group = False
 try:
-    res = subprocess.run(['agy', 'usage', '--json'], capture_output=True, text=True, timeout=12)
+    res = subprocess.run(['agy', 'usage', '--json'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12)
+    combined_out = ((res.stdout or '') + '\n' + (res.stderr or '')).lower()
+    if any(k in combined_out for k in ('authentication required', 'please visit the url to log in', 'accounts.google.com/o/oauth2/auth', 'invalid_grant', 'authentication failed', 'authentication timed out')):
+        print('NEEDS_REAUTH')
+        raise SystemExit(0)
     data = json.loads(res.stdout or '{}')
     groups = data.get('command', {}).get('data', {}).get('groups', [])
     for g in groups:
@@ -2648,6 +2652,7 @@ poll_once()
     LAST_LOG_SIZE=0
     LAST_LOG_TS=$(date +%s)
     WATCHDOG_TERMINATED=0
+    AUTH_ABORTED=0
 
     while is_pid_alive "$AGY_PID"; do
       sleep 2
@@ -2656,6 +2661,15 @@ poll_once()
       if [ "$CUR_LOG_SIZE" != "$LAST_LOG_SIZE" ]; then
         LAST_LOG_SIZE="$CUR_LOG_SIZE"
         LAST_LOG_TS="$NOW_TS"
+      fi
+      if head -n 40 "$TMP_LOG" 2>/dev/null | grep -qiE "authentication required|please visit the url to log in|accounts\.google\.com/o/oauth2/auth"; then
+        TS_AUTH=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+        echo "🔐 [$TS_AUTH] [AGY_REAUTH] Demande d'authentification OAuth détectée — arrêt immédiat d'Antigravity CLI (PID $AGY_PID)."
+        AUTH_ABORTED=1
+        kill -TERM "$AGY_PID" 2>/dev/null || true
+        sleep 1
+        kill -KILL "$AGY_PID" 2>/dev/null || true
+        break
       fi
       if [ -f "$WATCHER_STATE" ]; then
         FINAL_FLAG=$(awk '{print $1}' "$WATCHER_STATE" 2>/dev/null || echo 0)
@@ -2712,6 +2726,52 @@ poll_once()
     fi
   }
 
+  check_agy_auth_required() {
+    IS_AUTH_REQUIRED=0
+    if [ "${AUTH_ABORTED:-0}" -eq 1 ]; then
+      IS_AUTH_REQUIRED=1
+      return
+    fi
+    if grep -qiE "authentication required|please visit the url to log in|accounts\.google\.com/o/oauth2/auth|authentication timed out|authentication failed|invalid_grant" "$TMP_LOG" 2>/dev/null; then
+      IS_AUTH_REQUIRED=1
+    fi
+  }
+
+  is_agy_reauth_flagged() {
+    target_acc="$1"
+    marker="/mnt/antigravity-auth/$target_acc/.reauth-required"
+    [ -f "$marker" ] || return 1
+    if find "/mnt/antigravity-auth/$target_acc/antigravity-cli" "/mnt/antigravity-auth/$target_acc/keyrings" -type f -newer "$marker" 2>/dev/null | grep -q .; then
+      rm -f "$marker" 2>/dev/null || true
+      return 1
+    fi
+    return 0
+  }
+
+  mark_agy_reauth() {
+    target_acc="$1"
+    reason="$2"
+    ts_reauth=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    acc_dir="/mnt/antigravity-auth/$target_acc"
+    if [ -d "$acc_dir" ] || mkdir -p "$acc_dir" 2>/dev/null; then
+      python3 -c "
+import json, os, sys
+p = os.path.join(sys.argv[1], '.reauth-required')
+tmp = p + '.tmp'
+payload = {
+    'email': sys.argv[2],
+    'reason': sys.argv[3],
+    'detected_at': sys.argv[4],
+    'job_id': os.environ.get('AMARAKI_JOB_ID', ''),
+}
+with open(tmp, 'w', encoding='utf-8') as f:
+    json.dump(payload, f)
+os.replace(tmp, p)
+" "$acc_dir" "$target_acc" "$reason" "$ts_reauth" 2>/dev/null || true
+    fi
+    echo "🔐 [$ts_reauth] [AGY_REAUTH] Compte $target_acc marqué à ré-authentifier ($reason) — bascule sur le compte suivant."
+  }
+
   for CAND_ACC in $ALL_CANDIDATES; do
     CAND_ACC=$(printf '%s' "$CAND_ACC" | tr -d '[:space:]')
     [ -z "$CAND_ACC" ] && continue
@@ -2720,6 +2780,11 @@ poll_once()
     esac
     TRIED_ACCS="${TRIED_ACCS}${CAND_ACC},"
     if [ "$ATTEMPT_NUM" -gt 0 ] && [ "$CAND_ACC" != "$FALLBACK_ACC" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/antigravity-cli" ] && [ ! -d "/mnt/antigravity-auth/$CAND_ACC/keyrings" ]; then
+      continue
+    fi
+    if is_agy_reauth_flagged "$CAND_ACC"; then
+      TS_SKIP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+      echo "🔐 [$TS_SKIP] [AGY_REAUTH] Compte $CAND_ACC déjà marqué à ré-authentifier, passage au suivant."
       continue
     fi
     ATTEMPT_NUM=$((ATTEMPT_NUM + 1))
@@ -2732,6 +2797,10 @@ poll_once()
     apply_agy_account "$CAND_ACC"
 
     MODEL_DECISION=$(resolve_agy_model_for_account)
+    if [ "$MODEL_DECISION" = "NEEDS_REAUTH" ]; then
+      mark_agy_reauth "$CAND_ACC" "agy usage: authentification OAuth requise"
+      continue
+    fi
     if [ "$MODEL_DECISION" = "ACCOUNT_EXHAUSTED" ]; then
       echo "⚠️ [$TS_ATTEMPT] [AGY_QUOTA] Compte $CAND_ACC épuisé (Gemini=0%, Sonnet indisponible/0%), passage au suivant."
       continue
@@ -2748,6 +2817,11 @@ poll_once()
     esac
 
     exec_agy_with_stream
+    check_agy_auth_required
+    if [ "$IS_AUTH_REQUIRED" -eq 1 ]; then
+      mark_agy_reauth "$CAND_ACC" "agy exec: authentification OAuth requise"
+      continue
+    fi
     check_agy_saturated
     if [ "$EXIT_CODE" -eq 0 ] && [ "$IS_SATURATED" -eq 0 ]; then
       break
@@ -6778,7 +6852,11 @@ Mission terminée avec succès.
                 window_24h: window,
                 recent_429_errors: 0,
                 google_quota: None,
+                needs_reauth: false,
+                reauth_reason: None,
+                reauth_detected_at: None,
             }],
+            reauth_required_accounts: vec![],
             limits: QuotaLimits {
                 quota_5h_tokens: 5_000_000,
                 quota_24h_tokens: 20_000_000,
