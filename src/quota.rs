@@ -175,6 +175,14 @@ struct GoogleQuotaCacheFile {
     accounts: HashMap<String, GoogleQuotaSnapshot>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+struct ReauthMarker {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    detected_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AccountQuota {
     pub email: String,
@@ -192,6 +200,12 @@ pub struct AccountQuota {
     pub recent_429_errors: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_quota: Option<GoogleQuotaSnapshot>,
+    #[serde(default)]
+    pub needs_reauth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reauth_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reauth_detected_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -208,6 +222,8 @@ pub struct AntigravityQuotaResponse {
     pub recommended_account: Option<String>,
     pub recommended_role: Option<String>,
     pub accounts: Vec<AccountQuota>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reauth_required_accounts: Vec<String>,
     pub limits: QuotaLimits,
     pub checked_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,7 +385,14 @@ impl AntigravityQuotaClient {
                 .map(|gq| gq.remaining_percent <= 0.0)
                 .unwrap_or(false);
 
-            let status = if google_saturated
+            let reauth = self.read_reauth_marker(email);
+            let needs_reauth = reauth.is_some();
+            let reauth_reason = reauth.as_ref().and_then(|m| m.reason.clone());
+            let reauth_detected_at = reauth.as_ref().and_then(|m| m.detected_at.clone());
+
+            let status = if needs_reauth {
+                "REAUTH_REQUIRED"
+            } else if google_saturated
                 || recent_429_errors > 0
                 || usage_percent >= SATURATED_THRESHOLD_PERCENT
             {
@@ -396,12 +419,21 @@ impl AntigravityQuotaClient {
                 window_24h,
                 recent_429_errors,
                 google_quota,
+                needs_reauth,
+                reauth_reason,
+                reauth_detected_at,
             });
         }
 
+        let reauth_required_accounts: Vec<String> = accounts
+            .iter()
+            .filter(|a| a.needs_reauth)
+            .map(|a| a.email.clone())
+            .collect();
+
         let recommended = accounts
             .iter()
-            .filter(|a| a.status != "SATURATED")
+            .filter(|a| a.status != "SATURATED" && !a.needs_reauth)
             .min_by_key(|a| {
                 let status_rank = if a.status == "OK" { 0 } else { 1 };
                 let role_rank = if a.role == "primary" { 0 } else { 1 };
@@ -432,6 +464,7 @@ impl AntigravityQuotaClient {
             recommended_account,
             recommended_role,
             accounts,
+            reauth_required_accounts,
             limits: QuotaLimits {
                 quota_5h_tokens: self.config.quota_5h_tokens,
                 quota_24h_tokens: self.config.quota_24h_tokens,
@@ -497,6 +530,39 @@ impl AntigravityQuotaClient {
         serde_json::from_str::<GoogleQuotaCacheFile>(&raw).unwrap_or_default()
     }
 
+    fn read_reauth_marker(&self, email: &str) -> Option<ReauthMarker> {
+        let base_dir = self
+            .config
+            .quota_cache_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("/mnt/antigravity-auth"));
+        let acc_dir = base_dir.join(email);
+        let marker_path = acc_dir.join(".reauth-required");
+        let marker_meta = std::fs::metadata(&marker_path).ok()?;
+        let marker_mtime = marker_meta.modified().ok();
+
+        if let Some(m_time) = marker_mtime {
+            for sub in ["antigravity-cli", "keyrings"] {
+                let sub_dir = acc_dir.join(sub);
+                if has_newer_file(&sub_dir, m_time) {
+                    let _ = std::fs::remove_file(&marker_path);
+                    return None;
+                }
+            }
+        }
+
+        let raw = std::fs::read_to_string(&marker_path).unwrap_or_default();
+        let parsed = serde_json::from_str::<ReauthMarker>(&raw).unwrap_or_default();
+        Some(ReauthMarker {
+            reason: parsed
+                .reason
+                .or_else(|| Some("Authentification OAuth requise".to_string())),
+            detected_at: parsed.detected_at,
+        })
+    }
+
     fn degraded_response(&self, checked_at: String, error: String) -> AntigravityQuotaResponse {
         let accounts = self
             .config
@@ -507,10 +573,16 @@ impl AntigravityQuotaClient {
                 let role = if idx == 0 { "primary" } else { "fallback" }.to_string();
                 let window_5h = WindowUsage::unknown(self.config.quota_5h_tokens);
                 let window_24h = WindowUsage::unknown(self.config.quota_24h_tokens);
+                let reauth = self.read_reauth_marker(email);
+                let needs_reauth = reauth.is_some();
                 AccountQuota {
                     email: email.clone(),
                     role,
-                    status: "UNKNOWN".to_string(),
+                    status: if needs_reauth {
+                        "REAUTH_REQUIRED".to_string()
+                    } else {
+                        "UNKNOWN".to_string()
+                    },
                     usage_percent: 0.0,
                     used_tokens_5h: 0,
                     remaining_tokens_5h: self.config.quota_5h_tokens,
@@ -522,20 +594,31 @@ impl AntigravityQuotaClient {
                     window_24h,
                     recent_429_errors: 0,
                     google_quota: None,
+                    needs_reauth,
+                    reauth_reason: reauth.as_ref().and_then(|m| m.reason.clone()),
+                    reauth_detected_at: reauth.as_ref().and_then(|m| m.detected_at.clone()),
                 }
             })
             .collect::<Vec<_>>();
 
-        let recommended_account = accounts.first().map(|a| a.email.clone());
-        let recommended_role = accounts.first().map(|a| a.role.clone());
+        let reauth_required_accounts: Vec<String> = accounts
+            .iter()
+            .filter(|a| a.needs_reauth)
+            .map(|a| a.email.clone())
+            .collect();
+
+        let recommended = accounts.iter().find(|a| !a.needs_reauth);
+        let recommended_account = recommended.map(|a| a.email.clone());
+        let recommended_role = recommended.map(|a| a.role.clone());
 
         AntigravityQuotaResponse {
             telemetry_available: false,
             status: "UNKNOWN".to_string(),
-            can_launch: true,
+            can_launch: recommended.is_some(),
             recommended_account,
             recommended_role,
             accounts,
+            reauth_required_accounts,
             limits: QuotaLimits {
                 quota_5h_tokens: self.config.quota_5h_tokens,
                 quota_24h_tokens: self.config.quota_24h_tokens,
@@ -544,6 +627,27 @@ impl AntigravityQuotaClient {
             error: Some(error),
         }
     }
+}
+
+fn has_newer_file(dir: &std::path::Path, since: std::time::SystemTime) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if has_newer_file(&path, since) {
+                return true;
+            }
+        } else if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified > since {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn fallback_threshold_percent_from_env() -> f64 {
@@ -1059,5 +1163,42 @@ mod tests {
         );
         assert_eq!(resp.accounts[1].status, "OK");
         assert_eq!(resp.accounts[1].usage_percent, 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_quota_marks_reauth_required_and_excludes_from_recommendation() {
+        let base_dir =
+            std::env::temp_dir().join(format!("amaraki-reauth-test-{}", uuid::Uuid::new_v4()));
+        let cache_path = base_dir.join(".quota-cache.json");
+        let acc1 = "joseph.zacharie.ai3@gmail.com";
+        let acc2 = "joseph.zacharie@gmail.com";
+        std::fs::create_dir_all(base_dir.join(acc1)).unwrap();
+        std::fs::write(
+            &cache_path,
+            r#"{"updated_at":"2027-01-01T15:00:00Z","accounts":{"joseph.zacharie.ai3@gmail.com":{"remaining_percent":100.0},"joseph.zacharie@gmail.com":{"remaining_percent":100.0}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base_dir.join(acc1).join(".reauth-required"),
+            r#"{"email":"joseph.zacharie.ai3@gmail.com","reason":"agy exec: authentification OAuth requise","detected_at":"2027-01-01T15:28:02Z"}"#,
+        )
+        .unwrap();
+
+        let mut cfg = test_config("http://127.0.0.1:1".to_string());
+        cfg.timeout = Duration::from_millis(150);
+        cfg.quota_cache_path = Some(cache_path.to_string_lossy().to_string());
+        let client = AntigravityQuotaClient::with_config(cfg);
+        let resp = client.fetch_quota().await;
+        let _ = std::fs::remove_dir_all(&base_dir);
+
+        assert_eq!(resp.accounts[0].status, "REAUTH_REQUIRED");
+        assert!(resp.accounts[0].needs_reauth);
+        assert_eq!(
+            resp.accounts[0].reauth_reason.as_deref(),
+            Some("agy exec: authentification OAuth requise")
+        );
+        assert_eq!(resp.reauth_required_accounts, vec![acc1.to_string()]);
+        assert_eq!(resp.recommended_account.as_deref(), Some(acc2));
+        assert!(resp.can_launch);
     }
 }
