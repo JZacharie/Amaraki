@@ -2452,7 +2452,7 @@ has_sonnet_group = False
 try:
     res = subprocess.run(['agy', 'usage', '--json'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12)
     combined_out = ((res.stdout or '') + '\n' + (res.stderr or '')).lower()
-    if any(k in combined_out for k in ('authentication required', 'please visit the url to log in', 'accounts.google.com/o/oauth2/auth', 'invalid_grant', 'authentication failed', 'authentication timed out')):
+    if any(k in combined_out for k in ('please sign in', 'sign in to view account usage', 'authentication required', 'please visit the url to log in', 'accounts.google.com/o/oauth2/auth', 'invalid_grant', 'authentication failed', 'authentication timed out')):
         print('NEEDS_REAUTH')
         raise SystemExit(0)
     data = json.loads(res.stdout or '{}')
@@ -2662,7 +2662,7 @@ poll_once()
         LAST_LOG_SIZE="$CUR_LOG_SIZE"
         LAST_LOG_TS="$NOW_TS"
       fi
-      if head -n 40 "$TMP_LOG" 2>/dev/null | grep -qiE "authentication required|please visit the url to log in|accounts\.google\.com/o/oauth2/auth"; then
+      if head -n 40 "$TMP_LOG" 2>/dev/null | grep -qiE "please sign in|sign in to view account usage|authentication required|please visit the url to log in|accounts\.google\.com/o/oauth2/auth"; then
         TS_AUTH=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
         echo "🔐 [$TS_AUTH] [AGY_REAUTH] Demande d'authentification OAuth détectée — arrêt immédiat d'Antigravity CLI (PID $AGY_PID)."
         AUTH_ABORTED=1
@@ -2732,7 +2732,7 @@ poll_once()
       IS_AUTH_REQUIRED=1
       return
     fi
-    if grep -qiE "authentication required|please visit the url to log in|accounts\.google\.com/o/oauth2/auth|authentication timed out|authentication failed|invalid_grant" "$TMP_LOG" 2>/dev/null; then
+    if grep -qiE "please sign in|sign in to view account usage|authentication required|please visit the url to log in|accounts\.google\.com/o/oauth2/auth|authentication timed out|authentication failed|invalid_grant" "$TMP_LOG" 2>/dev/null; then
       IS_AUTH_REQUIRED=1
     fi
   }
@@ -7272,5 +7272,15 @@ Impossible d'accéder au serveur MCP openobserve : outils MCP absents.
         assert!(msg.contains("opencode-agent"));
         assert!(msg.contains("agent-daily-digest-a026c337-tkqmz"));
         assert!(msg.contains("ContainerCreating"));
+    }
+
+    #[test]
+    fn test_k8s_source_detects_please_sign_in_reauth_prompt() {
+        let src = include_str!("k8s.rs");
+        let count = src.matches("please sign in").count();
+        assert!(
+            count >= 3,
+            "expected 'please sign in' in all 3 agy re-auth checks (usage, live loop, post-run), found {count}"
+        );
     }
 }
