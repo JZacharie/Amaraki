@@ -23,6 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Stage 4: Build only the application code (takes < 3s when code changes!)
 COPY Cargo.toml Cargo.lock ./
 COPY assets ./assets
+COPY config ./config
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
