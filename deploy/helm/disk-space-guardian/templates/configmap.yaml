@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "disk-space-guardian.fullname" . }}-config
+  labels:
+    {{- include "disk-space-guardian.labels" . | nindent 4 }}
+data:
+  GUARDIAN_PVC_ARCHIVE_CLASS: {{ .Values.guardian.pvcArchiveClass | quote }}
+  GUARDIAN_USAGE_THRESHOLD_PERCENT: {{ .Values.guardian.usageThresholdPercent | quote }}
+  GUARDIAN_NODE_FREE_SPACE_THRESHOLD_GB: {{ .Values.guardian.nodeFreeSpaceThresholdGB | quote }}
+  GUARDIAN_NODE_FREE_SPACE_THRESHOLD_PERCENT: {{ .Values.guardian.nodeFreeSpaceThresholdPercent | quote }}
+  GUARDIAN_SLACK_CHANNEL: {{ .Values.guardian.slackChannel | quote }}
+  GUARDIAN_BACKUP_TOOL: {{ .Values.guardian.backupTool | quote }}
+  GUARDIAN_BACKUP_MAX_AGE_HOURS: {{ .Values.guardian.backupMaxAgeHours | quote }}
+  GUARDIAN_VELERO_API_URL: {{ .Values.guardian.veleroApiUrl | quote }}
+  GUARDIAN_RESTIC_API_URL: {{ .Values.guardian.resticApiUrl | quote }}
+  GUARDIAN_RESTIC_REPOSITORY: {{ .Values.guardian.resticRepository | quote }}
+  GUARDIAN_PROMETHEUS_URL: {{ .Values.guardian.prometheusUrl | quote }}
+  GUARDIAN_GITHUB_REPO: {{ .Values.guardian.githubRepo | quote }}
+  GUARDIAN_FORECAST_DAYS: {{ .Values.guardian.forecastDays | quote }}
+  GUARDIAN_FORECAST_HORIZON_DAYS: {{ .Values.guardian.forecastHorizonDays | quote }}
+  GUARDIAN_NAMESPACES: {{ join "," .Values.guardian.namespaces | quote }}
+  GUARDIAN_EXCLUDE_NAMESPACES: {{ join "," .Values.guardian.excludeNamespaces | quote }}
+  GUARDIAN_DRY_RUN: {{ .Values.guardian.dryRun | quote }}
+  GUARDIAN_RUN_FORECAST: {{ .Values.guardian.runForecast | quote }}

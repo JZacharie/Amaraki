@@ -1,0 +1,25 @@
+{{- if .Values.rbac.create -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "disk-space-guardian.fullname" . }}
+  labels:
+    {{- include "disk-space-guardian.labels" . | nindent 4 }}
+rules:
+  # Least-privilege read access to inspect PVCs, Pods, and Nodes
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims", "pods", "nodes"]
+    verbs: ["get", "list", "watch"]
+  # Patch strictly for marking unreferenced archive PVCs with disabled annotations (no delete!)
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["patch"]
+  # Read-only access to Velero backup resources when configured
+  - apiGroups: ["velero.io"]
+    resources: ["backups"]
+    verbs: ["get", "list", "watch"]
+  # Read-only access to CloudNativePG database cluster resources when present
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["clusters"]
+    verbs: ["get", "list", "watch"]
+{{- end -}}
