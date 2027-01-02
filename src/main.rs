@@ -16,6 +16,7 @@ use tracing::{error, info, info_span, warn, Instrument};
 mod auth;
 mod capabilities;
 mod code_graph;
+mod disk_guardian;
 mod dragonfly;
 mod engagement_lead;
 mod gatekeeper;
@@ -140,6 +141,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(err) => {
                 error!(error = %err, "Échec fatal de la mise à jour Proxmox");
+                return Err(err.into());
+            }
+        }
+    }
+
+    if std::env::args().any(|arg| arg == "--disk-guardian" || arg == "--disk-guardian-dry-run") {
+        let force_dry_run = std::env::args().any(|arg| arg == "--disk-guardian-dry-run");
+        info!(
+            dry_run = force_dry_run,
+            "=== Exécution directe du Disk-Space Guardian (--disk-guardian) ==="
+        );
+        match disk_guardian::run_from_env(None, Some(&metrics), force_dry_run).await {
+            Ok(report) => {
+                info!(
+                    pvcs_checked = report.pvcs_checked,
+                    archive_pvcs_disabled = report.archive_pvcs_disabled,
+                    db_alerts = report.db_alerts,
+                    backups_missing_or_failed = report.backups_missing_or_failed,
+                    node_disk_alerts = report.node_disk_alerts,
+                    forecasts_generated = report.forecasts_generated,
+                    issues_created = report.issues_created,
+                    slack_alerts_sent = report.slack_alerts_sent,
+                    errors = report.errors.len(),
+                    "Scan Disk-Space Guardian terminé"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                error!(error = %err, "Échec fatal du scan Disk-Space Guardian");
                 return Err(err.into());
             }
         }
@@ -429,6 +459,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             require_auth_middleware(auth, req, next)
         }));
 
+    // 1g. Routes Disk-Space Guardian (/api/disk-guardian/* protégées par auth)
+    let auth_guardian_clone = auth.clone();
+    let disk_guardian_state = Arc::new(routes::disk_guardian::DiskGuardianApiState::new(
+        k8s_client.clone(),
+        metrics.clone(),
+    ));
+    let disk_guardian_routes = routes::disk_guardian::router(disk_guardian_state).route_layer(
+        middleware::from_fn(move |req, next| {
+            let auth = auth_guardian_clone.clone();
+            require_auth_middleware(auth, req, next)
+        }),
+    );
+
     // 2. Routes publiques & endpoints d'ingestion/métriques
     let public_routes = Router::new()
         .route("/health", get(|| async { "OK - Amaraki active" }))
@@ -477,6 +520,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(orchestrator_routes)
         .merge(talent_routes)
         .merge(proxmox_routes)
+        .merge(disk_guardian_routes)
         .layer(middleware::from_fn(move |req, next| {
             let auth = auth_log_clone.clone();
             auth::access_log_middleware(auth, req, next)

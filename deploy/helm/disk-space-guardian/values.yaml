@@ -1,0 +1,71 @@
+image:
+  repository: ghcr.io/jzacharie/amaraki
+  tag: latest
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+schedule: "0 6 * * *"
+concurrencyPolicy: Forbid
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+activeDeadlineSeconds: 600
+restartPolicy: OnFailure
+
+guardian:
+  pvcArchiveClass: "archive"
+  usageThresholdPercent: 80
+  nodeFreeSpaceThresholdGB: 15
+  nodeFreeSpaceThresholdPercent: 10
+  slackChannel: "#kusanagi-alerts"
+  backupTool: "velero" # or "restic"
+  backupMaxAgeHours: 24
+  veleroApiUrl: ""
+  resticApiUrl: ""
+  resticRepository: ""
+  prometheusUrl: ""
+  githubRepo: "JZacharie/Amaraki"
+  forecastDays: 7
+  forecastHorizonDays: 14
+  namespaces: [] # empty = all namespaces
+  excludeNamespaces: []
+  dryRun: false
+  runForecast: true
+
+secrets:
+  slackWebhookSecretName: "kusanagi-slack-webhook"
+  slackWebhookSecretKey: "webhook-url"
+  githubTokenSecretName: "github-bot-token"
+  githubTokenSecretKey: "token"
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 300m
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL

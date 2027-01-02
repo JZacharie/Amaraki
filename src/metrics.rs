@@ -450,6 +450,16 @@ pub struct MetricsStore {
     agents_spawned_total: AtomicU64,
     proxmox_update_success_total: AtomicU64,
     proxmox_update_failure_total: AtomicU64,
+    guardian_runs_total: AtomicU64,
+    guardian_pvc_checked_total: AtomicU64,
+    guardian_pvc_disabled_total: AtomicU64,
+    guardian_db_alerts_total: AtomicU64,
+    guardian_backup_missing_total: AtomicU64,
+    guardian_node_disk_alerts_total: AtomicU64,
+    guardian_issues_created_total: AtomicU64,
+    guardian_alerts_sent_total: AtomicU64,
+    guardian_forecasts_generated_total: AtomicU64,
+    guardian_last_run_timestamp_seconds: AtomicU64,
     precalc_executions_total: AtomicU64,
     precalc_duration_micros: AtomicU64,
     agent_launch_success_total: Arc<RwLock<HashMap<String, u64>>>,
@@ -512,6 +522,16 @@ impl MetricsStore {
             agents_spawned_total: AtomicU64::new(0),
             proxmox_update_success_total: AtomicU64::new(0),
             proxmox_update_failure_total: AtomicU64::new(0),
+            guardian_runs_total: AtomicU64::new(0),
+            guardian_pvc_checked_total: AtomicU64::new(0),
+            guardian_pvc_disabled_total: AtomicU64::new(0),
+            guardian_db_alerts_total: AtomicU64::new(0),
+            guardian_backup_missing_total: AtomicU64::new(0),
+            guardian_node_disk_alerts_total: AtomicU64::new(0),
+            guardian_issues_created_total: AtomicU64::new(0),
+            guardian_alerts_sent_total: AtomicU64::new(0),
+            guardian_forecasts_generated_total: AtomicU64::new(0),
+            guardian_last_run_timestamp_seconds: AtomicU64::new(0),
             precalc_executions_total: AtomicU64::new(0),
             precalc_duration_micros: AtomicU64::new(0),
             agent_launch_success_total: Arc::new(RwLock::new(HashMap::new())),
@@ -539,6 +559,40 @@ impl MetricsStore {
     pub fn record_proxmox_update_failure(&self) {
         self.proxmox_update_failure_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_guardian_run(
+        &self,
+        pvcs_checked: u64,
+        pvcs_disabled: u64,
+        db_alerts: u64,
+        backup_missing: u64,
+        node_disk_alerts: u64,
+        issues_created: u64,
+        alerts_sent: u64,
+        forecasts_generated: u64,
+    ) {
+        self.guardian_runs_total.fetch_add(1, Ordering::Relaxed);
+        self.guardian_pvc_checked_total
+            .fetch_add(pvcs_checked, Ordering::Relaxed);
+        self.guardian_pvc_disabled_total
+            .fetch_add(pvcs_disabled, Ordering::Relaxed);
+        self.guardian_db_alerts_total
+            .fetch_add(db_alerts, Ordering::Relaxed);
+        self.guardian_backup_missing_total
+            .fetch_add(backup_missing, Ordering::Relaxed);
+        self.guardian_node_disk_alerts_total
+            .fetch_add(node_disk_alerts, Ordering::Relaxed);
+        self.guardian_issues_created_total
+            .fetch_add(issues_created, Ordering::Relaxed);
+        self.guardian_alerts_sent_total
+            .fetch_add(alerts_sent, Ordering::Relaxed);
+        self.guardian_forecasts_generated_total
+            .fetch_add(forecasts_generated, Ordering::Relaxed);
+        let now = Utc::now().timestamp().max(0) as u64;
+        self.guardian_last_run_timestamp_seconds
+            .store(now, Ordering::Relaxed);
     }
 
     pub fn record_precalc_duration(&self, duration_secs: f64) {
@@ -1472,6 +1526,81 @@ impl MetricsStore {
         out.push_str(&format!(
             "amr_proxmox_update_failure_total {}\n\n",
             self.proxmox_update_failure_total.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP guardian_runs_total Total Disk-Space Guardian scans executed\n");
+        out.push_str("# TYPE guardian_runs_total counter\n");
+        out.push_str(&format!(
+            "guardian_runs_total {}\n",
+            self.guardian_runs_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP guardian_pvc_checked_total Total PVCs inspected by Disk-Space Guardian\n",
+        );
+        out.push_str("# TYPE guardian_pvc_checked_total counter\n");
+        out.push_str(&format!(
+            "guardian_pvc_checked_total {}\n",
+            self.guardian_pvc_checked_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP guardian_pvc_disabled_total Total archive PVCs annotated as disabled\n",
+        );
+        out.push_str("# TYPE guardian_pvc_disabled_total counter\n");
+        out.push_str(&format!(
+            "guardian_pvc_disabled_total {}\n",
+            self.guardian_pvc_disabled_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP guardian_db_alerts_total Total DB role storage saturation alerts raised\n",
+        );
+        out.push_str("# TYPE guardian_db_alerts_total counter\n");
+        out.push_str(&format!(
+            "guardian_db_alerts_total {}\n",
+            self.guardian_db_alerts_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP guardian_backup_missing_total Total missing or failed PVC backups detected\n",
+        );
+        out.push_str("# TYPE guardian_backup_missing_total counter\n");
+        out.push_str(&format!(
+            "guardian_backup_missing_total {}\n",
+            self.guardian_backup_missing_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP guardian_node_disk_alerts_total Total node/ProxBox low disk space alerts raised\n");
+        out.push_str("# TYPE guardian_node_disk_alerts_total counter\n");
+        out.push_str(&format!(
+            "guardian_node_disk_alerts_total {}\n",
+            self.guardian_node_disk_alerts_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP guardian_issues_created_total Total GitHub human-review issues created\n",
+        );
+        out.push_str("# TYPE guardian_issues_created_total counter\n");
+        out.push_str(&format!(
+            "guardian_issues_created_total {}\n",
+            self.guardian_issues_created_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP guardian_alerts_sent_total Total Slack alerts dispatched by Disk-Space Guardian\n");
+        out.push_str("# TYPE guardian_alerts_sent_total counter\n");
+        out.push_str(&format!(
+            "guardian_alerts_sent_total {}\n",
+            self.guardian_alerts_sent_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP guardian_forecasts_generated_total Total disk saturation forecasts generated\n",
+        );
+        out.push_str("# TYPE guardian_forecasts_generated_total counter\n");
+        out.push_str(&format!(
+            "guardian_forecasts_generated_total {}\n",
+            self.guardian_forecasts_generated_total
+                .load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP guardian_last_run_timestamp_seconds Unix timestamp of last Disk-Space Guardian run\n");
+        out.push_str("# TYPE guardian_last_run_timestamp_seconds gauge\n");
+        out.push_str(&format!(
+            "guardian_last_run_timestamp_seconds {}\n\n",
+            self.guardian_last_run_timestamp_seconds
+                .load(Ordering::Relaxed)
         ));
 
         out.push_str("# HELP amaraki_agents_spawned_total Total number of agent jobs spawned\n");
